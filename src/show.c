@@ -659,7 +659,7 @@ int sh_arp(Session *s, char **v, int n, int neg)
             }
     time_t now = time(NULL);
     for (int a = 0; a < k; a++) {
-        char ip[16], m[16], age[12];
+        char ip[16], m[16], age[24];
         ip_str(ips[a], ip);
         int ifi;
         if (kind[a] == 0) {

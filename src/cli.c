@@ -147,7 +147,7 @@ static int match_if(const Device *d, char **tok, int ntok, int i, int allow_new,
                 snprintf(base, sizeof base, "%s%.*s", IFTYPES[found], (int)(dot - num), num);
                 long v = strtol(dot + 1, &end, 10);
                 if (if_find((Device *)d, base) >= 0 && !*end && end != dot + 1 && v >= 0 && v <= 4294967295L) {
-                    snprintf(out, 64, "%s.%ld", base, v);
+                    snprintf(out, 64, "%.40s.%ld", base, v);
                     return used;
                 }
             }

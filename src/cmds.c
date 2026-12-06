@@ -429,7 +429,7 @@ static int ping_common(Session *s, const char *dst, uint32_t src, int repeat)
         if ((i + 1) % 70 == 0)
             buf_adds(&marks, "\n");
     }
-    outf(s, "%s\n", marks.s);
+    outf(s, "%s\n", marks.s ? marks.s : "");
     buf_free(&marks);
     if (ok)
         outf(s, "Success rate is %d percent (%d/%d), round-trip min/avg/max = 1/1/%d ms\n", ok * 100 / repeat,
@@ -1347,10 +1347,10 @@ void cli_answer(Session *s, const char *a)
             reload_now(s);
         break;
     case ASK_DELETE_NAME: {
-        char f[256];
+        char f[512];
         snprintf(f, sizeof f, "%s", *a ? a : s->ask_cmd);
         snprintf(s->ask_cmd, sizeof s->ask_cmd, "%s", f);
-        char q[300];
+        char q[600];
         snprintf(q, sizeof q, "Delete flash:/%s? [confirm]", f);
         ask(s, ASK_DELETE_CONFIRM, q);
         break;
