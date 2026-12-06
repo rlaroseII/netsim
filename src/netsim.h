@@ -71,7 +71,21 @@ typedef struct {
     int encap_vlan, encap_native;
     /* speed and duplex as typed (shown in the config) */
     char speed[8], duplex[8];
+    /* OSPF on this interface */
+    int ospf_cost;          /* 0: from the bandwidth */
+    int ospf_prio;          /* 1 */
+    int ospf_hello, ospf_dead;  /* 10, 40 (dead: 4 x hello unless set) */
+    int ospf_dead_set;
+    int ospf_p2p;           /* ip ospf network point-to-point */
+    long ospf_area;         /* ip ospf PID area A: the area, else -1 */
+    int ospf_pid;
+    /* filters and NAT */
+    char acl_in[32], acl_out[32];   /* ip access-group NAME in/out ("": none) */
+    int nat;                /* 0, NAT_INSIDE, NAT_OUTSIDE */
+    char helper[4][16];     /* ip helper-address (as typed) */
 } Iface;
+
+enum { NAT_INSIDE = 1, NAT_OUTSIDE = 2 };
 
 enum { IF_PHYS, IF_SUB, IF_SVI, IF_LOOP, IF_NIC };
 
@@ -89,6 +103,39 @@ typedef struct {
     int ifidx;
     time_t when;
 } ArpEntry;
+
+/* OSPF: one process per router (the CCNA's) */
+typedef struct {
+    uint32_t net, wild;
+    long area;
+} OspfNet;
+
+typedef struct {
+    int pid;                /* 0: no router ospf */
+    uint32_t rid_cfg;       /* router-id, as configured */
+    uint32_t rid;           /* the one in use (kept until clear ip ospf process) */
+    OspfNet *nets;
+    int nnets;
+    int passive_default;
+    unsigned char passive[MAX_IF];      /* passive-interface (or, with default, no passive) */
+    int def_orig, def_orig_always;
+    long ref_bw;            /* auto-cost reference-bandwidth, Mb/s (100) */
+    time_t started;
+} Ospf;
+
+/* a route in a routing table */
+typedef struct {
+    uint32_t net, mask, nh;
+    int ifidx;
+    int ad;
+    int metric;
+    char code;              /* C L S O */
+    int ia, e2, cand;       /* O IA, O*E2 (external type 2), * (a default) */
+    int nalt;               /* equal-cost paths besides this one */
+    uint32_t alt_nh[3];
+    int alt_if[3];
+    time_t since;
+} Route;
 
 typedef struct {
     uint8_t mac[6];
@@ -139,6 +186,7 @@ struct Device {
     int narp;
     MacEntry *macs;
     int nmacs;
+    Ospf ospf;
     /* a PC's own */
     char *pc_dns;
     /* what was typed, for show history: kept per session */
@@ -185,15 +233,50 @@ typedef struct {
     unsigned char probes[32];   /* traceroute: which of the 3 probes came back (bits) */
     int src_arp_fail;       /* the sender itself found no one (Windows: unreachable from itself) */
     uint32_t from;          /* who said unreachable */
+    int admin;              /* ...because an access list said no */
 } PingResult;
+/* a packet as the filters see it */
+enum { P_ICMP = 1, P_TCP = 6, P_UDP = 17 };
+typedef struct {
+    uint32_t src, dst;
+    int proto;
+    int sport, dport;       /* TCP/UDP ports; ICMP: the echo's identifier in sport */
+} Packet;
 void net_ping(Device *src, uint32_t dst, uint32_t src_ip, PingResult *r);
+/* a TCP connection or UDP request from src to dst:port: 0 answered, 1 refused
+ * (nothing listens), 2 unreachable (r->from says who), 3 no answer */
+int net_connect(Device *src, uint32_t dst, int proto, int port, PingResult *r);
+/* does the device answer on this port (a router's vty, a server's service) */
+int dev_listens(const Device *d, int proto, int port);
 void net_trace(Device *src, uint32_t dst, PingResult *r);
 int route_lookup(Device *d, uint32_t dst, int *ifidx, uint32_t *nexthop, int *code);
+int net_rib(const Device *d, Route *out, int max);          /* the routing table */
+int static_default(const Device *d);        /* a usable static default route */
+/* the L3 interfaces a broadcast from interface i of d reaches (other devices) */
+int segment_peers(Device *d, int i, int *pdev, int *pif, int max);
+
+/* ospf.c */
+int ospf_enabled_if(const Device *d, int i, long *area);   /* 1: OSPF runs on it */
+int ospf_routes(const Device *d, Route *out, int max);
+int ospf_if_cost(const Device *d, int i);
+uint32_t ospf_rid(Device *d);
+void ospf_clear(Device *d);
+void ospf_forget(void);     /* a new lab: route ages start again */
+typedef struct {
+    int dev, ifidx;         /* on d's interface */
+    int ndev, nif;          /* the neighbor and its interface */
+    uint32_t nrid;
+    int full;               /* FULL (else 2WAY) */
+    int nrole;              /* the neighbor's: 0 DROTHER, 1 DR, 2 BDR, 3 point-to-point */
+} OspfNbr;
+int ospf_neighbors(OspfNbr *out, int max);  /* every adjacency in the lab, both ways */
+int ospf_role(const Device *d, int i, uint32_t *dr, uint32_t *dr_ip, uint32_t *bdr, uint32_t *bdr_ip);
 void mac_str(const uint8_t *m, char *buf);   /* 0c00.1a2b.3c4d */
 
 /* the CLI (cli.c) */
 enum {
-    M_USER, M_PRIV, M_CONFIG, M_IF, M_SUBIF, M_RANGE, M_LINE, M_VLAN,
+    M_USER, M_PRIV, M_CONFIG, M_IF, M_SUBIF, M_RANGE, M_LINE, M_VLAN, M_ROUTER, M_ACL_STD, M_ACL_EXT,
+    M_DHCP,
     M_NMODES
 };
 

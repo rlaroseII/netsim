@@ -379,6 +379,12 @@ static void run_exec(Client *c)
         if (s->closing)
             break;
     }
+    /* a question nobody answered: the default, as Enter would */
+    for (int guard = 0; s->asking && guard < 5; guard++) {
+        cli_answer(s, "");
+        sess_out(s, s->cmdout.s ? s->cmdout.s : "");
+        buf_free(&s->cmdout);
+    }
     flush_client(c);
     c->done = 1;
 }

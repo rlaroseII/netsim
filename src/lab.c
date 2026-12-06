@@ -71,6 +71,8 @@ int if_add(Device *d, const char *name, int kind, int parent)
     f->allowed = xmalloc(MAX_VLAN + 1);
     memset(f->allowed, 1, MAX_VLAN + 1);
     f->shutdown = (kind == IF_PHYS && d->type == DEV_ROUTER) || kind == IF_SVI;
+    f->ospf_prio = 1;
+    f->ospf_area = -1;
     set_mac(d, i);
     return i;
 }
@@ -120,6 +122,14 @@ void dev_reset_config(Device *d)
         f->nonegotiate = 0;
         f->encap_vlan = f->encap_native = 0;
         f->speed[0] = f->duplex[0] = '\0';
+        f->ospf_cost = 0;
+        f->ospf_prio = 1;
+        f->ospf_hello = f->ospf_dead = f->ospf_dead_set = f->ospf_p2p = 0;
+        f->ospf_area = -1;
+        f->ospf_pid = 0;
+        f->acl_in[0] = f->acl_out[0] = '\0';
+        f->nat = 0;
+        memset(f->helper, 0, sizeof f->helper);
         if (f->kind == IF_SUB || f->kind == IF_LOOP || (f->kind == IF_SVI && strcmp(f->name, "Vlan1")))
             f->exists = 0;
         f->shutdown = (f->kind == IF_PHYS && d->type == DEV_ROUTER) || f->kind == IF_SVI;
@@ -127,6 +137,8 @@ void dev_reset_config(Device *d)
     free(d->routes);
     d->routes = NULL;
     d->nroutes = 0;
+    free(d->ospf.nets);
+    memset(&d->ospf, 0, sizeof d->ospf);
     d->default_gw = 0;
     d->ip_routing = d->type == DEV_ROUTER;
     free(d->enable_secret);
@@ -270,6 +282,7 @@ int lab_load(const char *path, char *err, size_t errlen)
         return -1;
     }
     lab_free();
+    ospf_forget();
     LAB.file = xstrdup(path);
     int rc = 0, ln = 0;
     Device *cfg = NULL;

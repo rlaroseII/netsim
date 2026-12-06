@@ -557,6 +557,10 @@ static const char *mode_suffix(const Session *s)
     case M_RANGE: return "(config-if-range)#";
     case M_LINE: return "(config-line)#";
     case M_VLAN: return "(config-vlan)#";
+    case M_ROUTER: return "(config-router)#";
+    case M_ACL_STD: return "(config-std-nacl)#";
+    case M_ACL_EXT: return "(config-ext-nacl)#";
+    case M_DHCP: return "(dhcp-config)#";
     }
     return "#";
 }
@@ -588,9 +592,8 @@ void ask(Session *s, int what, const char *prompt)
     s->line[0] = '\0';
     if (!s->script) {
         out(s, prompt);
-    } else if (s->script == 1 && what != ASK_BANNER) {
-        cli_answer(s, "");      /* a check takes the default */
     }
+    /* netsim exec: the next line is the answer, as when pasting into IOS (none: the default) */
 }
 
 void changed(Session *s)
@@ -648,11 +651,13 @@ static void run_cmd(Session *s, Parse *p, int neg)
         before = xmalloc((size_t)LAB.ndev * MAX_IF);
         if_snapshot(before);
     }
+    void *ob = ospf_snapshot();
     c->fn(s, p->v, p->nv, neg);
     if (before) {
         if_report(before);
         free(before);
     }
+    ospf_report(ob);
 }
 
 /* exec mode: a word that is no command is a host to telnet to */
@@ -693,8 +698,7 @@ void cli_exec(Session *s, const char *line, int base)
     Parse p;
     parse(s, &k, from, k.n, s->mode, neg, &p, 0);
     if (p.status != P_OK && p.status != P_AMBIG &&
-        (s->mode == M_IF || s->mode == M_SUBIF || s->mode == M_RANGE || s->mode == M_LINE ||
-         s->mode == M_VLAN)) {
+        s->mode > M_CONFIG) {
         Parse q;
         parse(s, &k, from, k.n, M_CONFIG, neg, &q, 0);
         if (q.status == P_OK || q.status == P_AMBIG ||

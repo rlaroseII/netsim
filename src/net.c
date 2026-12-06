@@ -227,6 +227,29 @@ static void flood(Device *d, int i, Flood *f)
     arrive(f, p->peer_dev, p->peer_if, tag, 0);
 }
 
+int segment_peers(Device *d, int i, int *pdev, int *pif, int max)
+{
+    Flood f;
+    flood(d, i, &f);
+    int n = 0;
+    for (int k = 0; k < f.nn && n < max; k++) {
+        Node *x = &f.n[k];
+        if (x->endpoint < 0 || &LAB.devs[x->dev] == d)
+            continue;
+        int dup = 0;
+        for (int q = 0; q < n; q++)
+            if (pdev[q] == x->dev && pif[q] == x->endpoint)
+                dup = 1;
+        if (!dup) {
+            pdev[n] = x->dev;
+            pif[n] = x->endpoint;
+            n++;
+        }
+    }
+    free(f.n);
+    return n;
+}
+
 /* --- MAC learning ----------------------------------------------------------------------------- */
 
 static void mac_learn(Device *sw, const uint8_t *mac, int vlan, int port)
@@ -272,14 +295,7 @@ static int arp_has(const Device *d, uint32_t ip)
 
 /* --- routing ------------------------------------------------------------------------------------- */
 
-typedef struct {
-    uint32_t net, mask, nh;
-    int ifidx;
-    int ad;
-    char code;              /* C L S */
-} Rt;
-
-static int rib(const Device *d, Rt *out, int max);
+typedef Route Rt;
 
 /* the best route to dst in a table: longest prefix */
 static const Rt *best(const Rt *t, int n, uint32_t dst)
@@ -313,55 +329,72 @@ static int static_exit(const Device *d, const StaticRoute *r, const Rt *conn, in
     return -1;
 }
 
-static int rib(const Device *d, Rt *out, int max)
+/* put r in the table unless a better distance has its prefix; it pushes out worse ones */
+static int rib_add(Rt *out, int n, int max, const Rt *r)
+{
+    for (int k = 0; k < n; k++)
+        if (out[k].net == r->net && out[k].mask == r->mask) {
+            if (out[k].ad < r->ad || (out[k].ad == r->ad && out[k].code != r->code))
+                return n;
+            if (out[k].ad == r->ad && out[k].code == 'S' && r->code == 'S')
+                break;      /* two statics: both */
+            out[k] = out[--n];
+            k--;
+        }
+    if (n < max)
+        out[n++] = *r;
+    return n;
+}
+
+static int rib_x(const Device *d, Rt *out, int max, int with_ospf)
 {
     int n = 0;
     for (int i = 0; i < d->nif && n + 2 <= max; i++) {
         const Iface *f = &d->ifs[i];
         if (!f->exists || !f->ip_set || !if_up(d, i))
             continue;
-        out[n++] = (Rt){ f->ip & f->mask, f->mask, 0, i, 0, 'C' };
+        out[n++] = (Rt){ .net = f->ip & f->mask, .mask = f->mask, .ifidx = i, .code = 'C' };
         if (d->type == DEV_ROUTER)
-            out[n++] = (Rt){ f->ip, 0xffffffffu, 0, i, 0, 'L' };
+            out[n++] = (Rt){ .net = f->ip, .mask = 0xffffffffu, .ifidx = i, .code = 'L' };
     }
     int nconn = n;
     if (d->type != DEV_ROUTER)
         return n;
     for (int i = 0; i < d->nroutes && n < max; i++) {
         const StaticRoute *r = &d->routes[i];
-        int e = static_exit(d, r, out, nconn, 0);
-        if (e < 0)
+        if (static_exit(d, r, out, nconn, 0) < 0)
             continue;
-        /* a better distance for the same prefix wins */
-        int skip = 0;
-        for (int k = 0; k < n; k++)
-            if (out[k].net == r->net && out[k].mask == r->mask) {
-                if (out[k].ad <= r->ad && !(out[k].code == 'S' && out[k].ad == r->ad))
-                    skip = 1;
-                else if (out[k].ad > r->ad) {
-                    out[k] = out[--n];
-                    k--;
-                }
-            }
-        if (!skip)
-            out[n++] = (Rt){ r->net, r->mask, r->nexthop, r->ifidx >= 0 ? r->ifidx : -1, r->ad, 'S' };
+        Rt x = { .net = r->net, .mask = r->mask, .nh = r->nexthop, .ifidx = r->ifidx >= 0 ? r->ifidx : -1,
+                 .ad = r->ad, .code = 'S', .cand = r->mask == 0 };
+        n = rib_add(out, n, max, &x);
+    }
+    if (with_ospf && d->ospf.pid) {
+        Rt o[128];
+        int no = ospf_routes(d, o, 128);
+        for (int i = 0; i < no; i++)
+            n = rib_add(out, n, max, &o[i]);
     }
     return n;
 }
 
-int net_rib(const Device *d, uint32_t *net, uint32_t *mask, uint32_t *nh, int *ifidx, int *ad, char *code, int max)
+static int rib(const Device *d, Rt *out, int max)
+{
+    return rib_x(d, out, max, 1);
+}
+
+int static_default(const Device *d)
 {
     Rt t[256];
-    int n = rib(d, t, 256 < max ? 256 : max);
-    for (int i = 0; i < n; i++) {
-        net[i] = t[i].net;
-        mask[i] = t[i].mask;
-        nh[i] = t[i].nh;
-        ifidx[i] = t[i].ifidx;
-        ad[i] = t[i].ad;
-        code[i] = t[i].code;
-    }
-    return n;
+    int n = rib_x(d, t, 256, 0);
+    for (int i = 0; i < n; i++)
+        if (t[i].code == 'S' && t[i].mask == 0)
+            return 1;
+    return 0;
+}
+
+int net_rib(const Device *d, Route *out, int max)
+{
+    return rib(d, out, max);
 }
 
 /*
@@ -398,6 +431,11 @@ int route_lookup(Device *d, uint32_t dst, int *ifidx, uint32_t *nexthop, int *co
             return -1;
         if (depth == 0)
             *code = r->code;
+        if (r->code == 'O') {
+            *ifidx = r->ifidx;
+            *nexthop = r->nh;
+            return 0;
+        }
         if (r->code != 'S') {
             *ifidx = r->ifidx;
             *nexthop = want == dst ? 0 : want;
@@ -528,7 +566,12 @@ static int arp_resolve(Device *d, int i, uint32_t target, int *rdev, int *rif, i
 
 /* --- forwarding --------------------------------------------------------------------------------------- */
 
-enum { FW_DELIVERED, FW_DROPPED, FW_UNREACH, FW_TTL };
+enum { FW_DELIVERED, FW_DROPPED, FW_UNREACH, FW_TTL, FW_REFUSED };
+
+/* filters and NAT (acl.c, nat.c): a packet in, out, translated */
+int acl_check(Device *d, int ifidx, int out, const Packet *p);   /* 1 permit */
+void nat_outside_in(Device *d, int in_if, Packet *p);
+void nat_inside_out(Device *d, int in_if, int out_if, Packet *p);
 
 static int owns(const Device *d, uint32_t ip)
 {
@@ -540,17 +583,31 @@ static int owns(const Device *d, uint32_t ip)
     return 0;
 }
 
+static int g_admin;         /* the unreachable was an access list's */
+
 /*
- * A packet to dst is at d (arrived on in_if, or -1 at its source). Follows
- * it. *who: the device that answered (delivered: the destination; unreach
- * and ttl: the router that said so), *who_ip: the address it answered from.
+ * A packet is at d (arrived on in_if, or -1 at its source). Follows it,
+ * changing it as NAT does. *who: the device that answered (delivered: the
+ * destination; unreach and ttl: the router that said so), *who_ip: the
+ * address it answered from.
  */
-static int forward(Device *d, int in_if, uint32_t dst, int ttl, int *arp_miss, Device **who, uint32_t *who_ip,
+static int forward(Device *d, int in_if, Packet *p, int ttl, int *arp_miss, Device **who, uint32_t *who_ip,
                    int hops)
 {
-    if (owns(d, dst)) {
+    if (in_if >= 0 && d->type == DEV_ROUTER) {
+        if (!acl_check(d, in_if, 0, p)) {
+            *who = d;
+            *who_ip = d->ifs[in_if].ip;
+            g_admin = 1;
+            return FW_UNREACH;
+        }
+        nat_outside_in(d, in_if, p);
+    }
+    if (owns(d, p->dst)) {
         *who = d;
-        *who_ip = dst;
+        *who_ip = p->dst;
+        if (p->proto != P_ICMP && !dev_listens(d, p->proto, p->dport))
+            return FW_REFUSED;
         return FW_DELIVERED;
     }
     if (in_if >= 0) {
@@ -568,14 +625,23 @@ static int forward(Device *d, int in_if, uint32_t dst, int ttl, int *arp_miss, D
     uint32_t nh;
     if (in_if >= 0)
         g_routers++;
-    if (route_lookup(d, dst, &ifidx, &nh, &code) < 0) {
+    if (route_lookup(d, p->dst, &ifidx, &nh, &code) < 0) {
         if (in_if < 0)
             return FW_DROPPED;
         *who = d;
         *who_ip = d->ifs[in_if].ip;
         return FW_UNREACH;
     }
-    uint32_t target = nh ? nh : dst;
+    if (in_if >= 0 && d->type == DEV_ROUTER) {
+        nat_inside_out(d, in_if, ifidx, p);
+        if (!acl_check(d, ifidx, 1, p)) {
+            *who = d;
+            *who_ip = d->ifs[in_if].ip;
+            g_admin = 1;
+            return FW_UNREACH;
+        }
+    }
+    uint32_t target = nh ? nh : p->dst;
     int first = d->type != DEV_PC && !arp_has(d, target);
     int rd, ri, proxy;
     path_add(d->name, d->ifs[ifidx].shortname);
@@ -591,7 +657,7 @@ static int forward(Device *d, int in_if, uint32_t dst, int ttl, int *arp_miss, D
         return FW_DROPPED;
     }
     Device *e = &LAB.devs[rd];
-    return forward(e, ri, dst, ttl, arp_miss, who, who_ip, hops + 1);
+    return forward(e, ri, p, ttl, arp_miss, who, who_ip, hops + 1);
 }
 
 /* the address d sends from, toward dst */
@@ -602,6 +668,33 @@ static uint32_t source_for(Device *d, uint32_t dst)
     if (route_lookup(d, dst, &ifidx, &nh, &code) < 0)
         return 0;
     return d->ifs[ifidx].ip;
+}
+
+static int echo_id = 1;
+
+/* the answer to a packet that reached `who` (as `at`, after any NAT): back to its sender */
+static int answer(Device *who, const Packet *at, Device *src, uint32_t src_ip, int proto)
+{
+    Packet back = { at->dst, at->src, proto, at->dport, at->sport };
+    if (proto == P_ICMP && at->proto == P_ICMP)
+        back.sport = back.dport = at->sport;
+    Device *b;
+    uint32_t bip;
+    buf_free(&path);
+    g_routers = 0;
+    int rst = forward(who, -1, &back, 255, NULL, &b, &bip, 0);
+    return rst == FW_DELIVERED && b == src && back.dst == src_ip;
+}
+
+/* an error (unreachable, time exceeded) from `who` back to the sender */
+static int error_back(Device *who, uint32_t who_ip, const Packet *orig, Device *src)
+{
+    Packet back = { who_ip, orig->src, P_ICMP, 0, 0 };
+    Device *b;
+    uint32_t bip;
+    buf_free(&path);
+    int rst = forward(who, -1, &back, 255, NULL, &b, &bip, 0);
+    return rst == FW_DELIVERED && b == src;
 }
 
 void net_ping(Device *src, uint32_t dst, uint32_t src_ip, PingResult *r)
@@ -620,32 +713,74 @@ void net_ping(Device *src, uint32_t dst, uint32_t src_ip, PingResult *r)
     if (!src_ip)
         return;
     g_src_fail = 0;
-    int st = forward(src, -1, dst, 255, &miss, &who, &who_ip, 0);
+    g_admin = 0;
+    Packet p = { src_ip, dst, P_ICMP, echo_id, echo_id };
+    echo_id = echo_id % 65000 + 1;
+    Packet orig = p;
+    int st = forward(src, -1, &p, 255, &miss, &who, &who_ip, 0);
     r->src_arp_fail = g_src_fail;
     r->arp_miss = miss;
     snprintf(r->path, sizeof r->path, "%s", path.s ? path.s : "");
     free(LAB.last_path);
     LAB.last_path = xstrdup(r->path);
     if (st == FW_DELIVERED) {
-        /* the echo reply finds its own way back */
-        Device *back;
-        uint32_t bip;
-        buf_free(&path);
-        g_routers = 0;
-        int rst = forward(who, -1, src_ip, 255, NULL, &back, &bip, 0);
-        r->ok = rst == FW_DELIVERED && back == src;
+        r->ok = answer(who, &p, src, src_ip, P_ICMP);
         r->hops = 1;
         r->ttl = (who->type == DEV_PC ? 128 : 255) - g_routers;
     } else if (st == FW_UNREACH) {
-        Device *back;
-        uint32_t bip;
-        buf_free(&path);
-        int rst = forward(who, -1, src_ip, 255, NULL, &back, &bip, 0);
-        r->unreachable = rst == FW_DELIVERED && back == src;
+        r->unreachable = error_back(who, who_ip, &orig, src);
+        r->admin = g_admin;
         r->hop_ip[0] = who_ip;
         r->from = who_ip;
     }
     buf_free(&path);
+}
+
+int net_connect(Device *src, uint32_t dst, int proto, int port, PingResult *r)
+{
+    memset(r, 0, sizeof *r);
+    buf_free(&path);
+    uint32_t src_ip = source_for(src, dst);
+    if (owns(src, dst))
+        return dev_listens(src, proto, port) ? 0 : 1;
+    if (!src_ip)
+        return 3;
+    static int eph = 49152;
+    eph = eph >= 65000 ? 49152 : eph + 1;
+    /* a connection tries a few times, as TCP does: ARP has time to finish */
+    for (int attempt = 0; attempt < 3; attempt++) {
+        Packet p = { src_ip, dst, proto, eph, port };
+        Packet orig = p;
+        Device *who;
+        uint32_t who_ip;
+        int miss = 0;
+        g_admin = 0;
+        buf_free(&path);
+        int st = forward(src, -1, &p, 255, &miss, &who, &who_ip, 0);
+        if (miss)
+            continue;
+        if (st == FW_DELIVERED) {
+            int ok = answer(who, &p, src, src_ip, proto);
+            buf_free(&path);
+            if (ok)
+                return 0;
+            continue;
+        }
+        if (st == FW_REFUSED) {
+            int ok = answer(who, &p, src, src_ip, proto);
+            buf_free(&path);
+            return ok ? 1 : 3;
+        }
+        if (st == FW_UNREACH) {
+            r->unreachable = error_back(who, who_ip, &orig, src);
+            r->admin = g_admin;
+            r->from = who_ip;
+            buf_free(&path);
+            return r->unreachable ? 2 : 3;
+        }
+    }
+    buf_free(&path);
+    return 3;
 }
 
 void net_trace(Device *src, uint32_t dst, PingResult *r)
@@ -654,6 +789,8 @@ void net_trace(Device *src, uint32_t dst, PingResult *r)
     uint32_t src_ip = source_for(src, dst);
     if (!src_ip)
         return;
+    /* IOS traces with UDP to high ports; Windows with ICMP echoes */
+    int udp = src->type != DEV_PC;
     for (int ttl = 1; ttl <= 30; ttl++) {
         int reached = 0, unreach = 0;
         r->hops = ttl;
@@ -661,18 +798,22 @@ void net_trace(Device *src, uint32_t dst, PingResult *r)
             buf_free(&path);
             Device *who;
             uint32_t who_ip;
-            int st = forward(src, -1, dst, ttl, NULL, &who, &who_ip, 0);
+            Packet p = { src_ip, dst, udp ? P_UDP : P_ICMP, 49152 + ttl * 3 + probe, 33434 + ttl * 3 + probe };
+            Packet orig = p;
+            g_admin = 0;
+            int st = forward(src, -1, &p, ttl, NULL, &who, &who_ip, 0);
             if (st == FW_DROPPED)
                 continue;
-            Device *back;
-            uint32_t bip;
-            buf_free(&path);
-            int rst = forward(who, -1, src_ip, 255, NULL, &back, &bip, 0);
-            if (rst != FW_DELIVERED || back != src)
+            int back;
+            if (st == FW_DELIVERED && !udp)
+                back = answer(who, &p, src, src_ip, P_ICMP);
+            else
+                back = error_back(who, st == FW_REFUSED || st == FW_DELIVERED ? p.dst : who_ip, &orig, src);
+            if (!back)
                 continue;
             r->probes[ttl - 1] |= (unsigned char)(1 << probe);
-            r->hop_ip[ttl - 1] = who_ip;
-            reached |= st == FW_DELIVERED;
+            r->hop_ip[ttl - 1] = st == FW_REFUSED || st == FW_DELIVERED ? orig.dst : who_ip;
+            reached |= st == FW_DELIVERED || st == FW_REFUSED;
             unreach |= st == FW_UNREACH;
         }
         if (reached) {

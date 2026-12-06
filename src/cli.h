@@ -62,10 +62,30 @@ void cli_answer(Session *s, const char *answer);
 
 enum { ASK_NONE, ASK_PASSWORD_ENABLE, ASK_PASSWORD_LOGIN, ASK_CONFIRM_RELOAD,
        ASK_SAVE_RELOAD, ASK_COPY_DEST, ASK_CONFIRM_ERASE, ASK_BANNER, ASK_DELETE_NAME,
-       ASK_DELETE_CONFIRM, ASK_COPY_SRCDEST, ASK_SETUP };
+       ASK_DELETE_CONFIRM, ASK_COPY_SRCDEST, ASK_SETUP, ASK_CLEAR_OSPF, ASK_CLEAR_NAT };
 void cli_setup_answer(Session *s, const char *a);
 const char *sock_path(void);
 int server_run(int foreground);
+
+/* ospf_cmds.c */
+int c_router_ospf(Session *, char **, int, int);
+int c_router_id(Session *, char **, int, int);
+int c_ospf_network(Session *, char **, int, int);
+int c_passive(Session *, char **, int, int);
+int c_def_orig(Session *, char **, int, int);
+int c_ref_bw(Session *, char **, int, int);
+int c_ip_ospf(Session *, char **, int, int);
+int c_clear_ospf(Session *, char **, int, int);
+int sh_ospf_nbr(Session *, char **, int, int);
+int sh_ospf_int_brief(Session *, char **, int, int);
+int sh_ospf_int(Session *, char **, int, int);
+int sh_ip_protocols(Session *, char **, int, int);
+int sh_ospf(Session *, char **, int, int);
+int sh_ospf_db(Session *, char **, int, int);
+void ospf_if_text(Buf *b, const Device *d, int i);
+void ospf_text(Buf *b, const Device *d);
+void *ospf_snapshot(void);
+void ospf_report(void *before);
 
 /* cmds.c */
 void do_reload(Device *d);

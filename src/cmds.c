@@ -1342,6 +1342,10 @@ void cli_answer(Session *s, const char *a)
         }
         ask(s, ASK_CONFIRM_RELOAD, "Proceed with reload? [confirm]");
         break;
+    case ASK_CLEAR_OSPF:
+        if (!strncasecmp(a, "yes", strlen(a)) && *a)
+            ospf_clear(d);
+        break;
     case ASK_CONFIRM_RELOAD:
         if (yes(a))
             reload_now(s);
@@ -1397,7 +1401,8 @@ void cli_answer(Session *s, const char *a)
 /* --- the table ------------------------------------------------------------------------------------------ */
 
 #define IFS (MODE(M_IF) | MODE(M_SUBIF) | MODE(M_RANGE))
-#define CFGS (CONF | IFS | MODE(M_LINE) | MODE(M_VLAN))
+#define CFGS (CONF | IFS | MODE(M_LINE) | MODE(M_VLAN) | MODE(M_ROUTER) | MODE(M_ACL_STD) | MODE(M_ACL_EXT) | MODE(M_DHCP))
+#define RTRM MODE(M_ROUTER)
 
 const Cmd CMDS[] = {
     /* exec */
@@ -1510,6 +1515,42 @@ const Cmd CMDS[] = {
     { IFS, 0, "exit", "Exit from interface configuration mode", c_exit, 0 },
     { MODE(M_LINE), 0, "exit", "Exit from line configuration mode", c_exit, 0 },
     { MODE(M_VLAN), 0, "exit", "Apply changes, bump revision number, and exit mode", c_exit, 0 },
+    { RTRM, 0, "exit", "Exit from routing protocol configuration mode", c_exit, 0 },
+
+    /* OSPF */
+    { CONF, RTR, "router ospf <1-65535>", "Enable a routing process|Open Shortest Path First (OSPF)|Process ID", c_router_ospf, F_NO },
+    { RTRM, 0, "router-id A.B.C.D", "router-id for this OSPF process (in IP address format)|OSPF router-id in IP address format", c_router_id, F_NO },
+    { RTRM, 0, "router-id", "router-id for this OSPF process (in IP address format)", c_router_id, F_ONLY_NO | F_HIDDEN },
+    { RTRM, 0, "network A.B.C.D A.B.C.D area <0-4294967295>", "Enable routing on an IP network|Network number|OSPF wild card bits|Set the OSPF area ID|OSPF area ID as a decimal value", c_ospf_network, F_NO },
+    { RTRM, 0, "network A.B.C.D A.B.C.D area A.B.C.D", "Enable routing on an IP network|Network number|OSPF wild card bits|Set the OSPF area ID|OSPF area ID in IP address format", c_ospf_network, F_NO },
+    { RTRM, 0, "passive-interface IF", "Suppress routing updates on an interface|", c_passive, F_NO },
+    { RTRM, 0, "passive-interface default", "Suppress routing updates on an interface|Suppress routing updates on all interfaces", c_passive, F_NO },
+    { RTRM, 0, "default-information originate", "Control distribution of default information|Distribute a default route", c_def_orig, F_NO },
+    { RTRM, 0, "default-information originate always", "Control distribution of default information|Distribute a default route|Always advertise default route", c_def_orig, 0 },
+    { RTRM, 0, "auto-cost reference-bandwidth <1-4294967>", "Calculate OSPF interface cost according to bandwidth|Use reference bandwidth method to assign OSPF cost|The reference bandwidth in terms of Mbits per second", c_ref_bw, F_NO },
+    { RTRM, 0, "auto-cost", "Calculate OSPF interface cost according to bandwidth", c_ref_bw, F_ONLY_NO | F_HIDDEN },
+    { IFS, RTR, "ip ospf <1-65535> area <0-4294967295>", "Interface Internet Protocol config commands|OSPF interface commands|Process ID|Enable routing on an IP network|OSPF area ID as a decimal value", c_ip_ospf, F_NO },
+    { IFS, RTR, "ip ospf <1-65535> area A.B.C.D", "Interface Internet Protocol config commands|OSPF interface commands|Process ID|Enable routing on an IP network|OSPF area ID in IP address format", c_ip_ospf, F_NO },
+    { IFS, RTR, "ip ospf cost <1-65535>", "Interface Internet Protocol config commands|OSPF interface commands|Interface cost|Cost", c_ip_ospf, F_NO },
+    { IFS, RTR, "ip ospf priority <0-255>", "Interface Internet Protocol config commands|OSPF interface commands|Router priority|Priority", c_ip_ospf, F_NO },
+    { IFS, RTR, "ip ospf hello-interval <1-65535>", "Interface Internet Protocol config commands|OSPF interface commands|Time between HELLO packets|Seconds", c_ip_ospf, F_NO },
+    { IFS, RTR, "ip ospf dead-interval <1-65535>", "Interface Internet Protocol config commands|OSPF interface commands|Interval after which a neighbor is declared dead|Seconds", c_ip_ospf, F_NO },
+    { IFS, RTR, "ip ospf network point-to-point", "Interface Internet Protocol config commands|OSPF interface commands|Network type|Specify OSPF point-to-point network", c_ip_ospf, F_NO },
+    { IFS, RTR, "ip ospf network broadcast", "Interface Internet Protocol config commands|OSPF interface commands|Network type|Specify OSPF broadcast multi-access network", c_ip_ospf, F_NO },
+    { IFS, RTR, "ip ospf cost", "", c_ip_ospf, F_ONLY_NO | F_HIDDEN },
+    { IFS, RTR, "ip ospf priority", "", c_ip_ospf, F_ONLY_NO | F_HIDDEN },
+    { IFS, RTR, "ip ospf hello-interval", "", c_ip_ospf, F_ONLY_NO | F_HIDDEN },
+    { IFS, RTR, "ip ospf dead-interval", "", c_ip_ospf, F_ONLY_NO | F_HIDDEN },
+    { IFS, RTR, "ip ospf network", "", c_ip_ospf, F_ONLY_NO | F_HIDDEN },
+    { PRIV, RTR, "clear ip ospf process", "Reset functions|IP|OSPF|Reset OSPF process", c_clear_ospf, 0 },
+    { EXEC, RTR, "show ip ospf", "Show running system information|IP information|OSPF information", sh_ospf, 0 },
+    { EXEC, RTR, "show ip ospf neighbor", "Show running system information|IP information|OSPF information|Neighbor list", sh_ospf_nbr, 0 },
+    { EXEC, RTR, "show ip ospf interface", "Show running system information|IP information|OSPF information|Interface information", sh_ospf_int, 0 },
+    { EXEC, RTR, "show ip ospf interface brief", "Show running system information|IP information|OSPF information|Interface information|Brief summary of OSPF interface information", sh_ospf_int_brief, 0 },
+    { EXEC, RTR, "show ip ospf interface IF", "Show running system information|IP information|OSPF information|Interface information|", sh_ospf_int, 0 },
+    { EXEC, RTR, "show ip ospf database", "Show running system information|IP information|OSPF information|Database summary", sh_ospf_db, 0 },
+    { EXEC, RTR, "show ip protocols", "Show running system information|IP information|IP routing protocol process parameters and statistics", sh_ip_protocols, 0 },
+    { EXEC, RTR, "show ip route ospf", "Show running system information|IP information|IP routing table|Open Shortest Path First (OSPF)", sh_ip_route, 0 },
     { CFGS, 0, "do LINE", "To run exec commands in config mode|Exec Command", c_do, 0 },
 
     /* interfaces */
@@ -1634,7 +1675,6 @@ static const char *NOSIM[] = {
     "P||which-route|Do OSI route table lookup and display results",
     "P||clear counters|Clear counters on one or all interfaces",
     "P||clear line|Reset a terminal line",
-    "P||clear ip|IP",
     "P||copy flash:|Copy from flash: file system",
     "P||copy tftp:|Copy from tftp: file system",
     "U||show aaa|Show AAA values",
@@ -1666,8 +1706,6 @@ static const char *NOSIM[] = {
     "U||show ip dhcp|Show items in the DHCP database",
     "U||show ip eigrp|IP-EIGRP show commands",
     "U||show ip nat|IP NAT information",
-    "U||show ip ospf|OSPF information",
-    "U||show ip protocols|IP routing protocol process parameters and statistics",
     "U||show ip rip|IP RIP show commands",
     "U||show ip ssh|Information on SSH",
     "C||aaa|Authentication, Authorization and Accounting.",
@@ -1688,7 +1726,9 @@ static const char *NOSIM[] = {
     "C|S|mac|Global MAC configuration subcommands",
     "C||ntp|Configure NTP",
     "C||privilege|Command privilege parameters",
-    "C||router|Enable a routing process",
+    "C|R|router eigrp|Enhanced Interior Gateway Routing Protocol (EIGRP)",
+    "C|R|router rip|Routing Information Protocol (RIP)",
+    "C|R|router bgp|Border Gateway Protocol (BGP)",
     "C||snmp-server|Modify SNMP engine parameters",
     "C||username|Establish User Name Authentication",
     "C|S|vtp|Configure global VTP state",
@@ -1719,7 +1759,6 @@ static const char *NOSIM[] = {
     "I|R|ip admission|Apply Network Admission Control",
     "I||ip helper-address|Specify a destination address for UDP broadcasts",
     "I|R|ip nat|NAT interface commands",
-    "I|R|ip ospf|OSPF interface commands",
     "I||ip proxy-arp|Enable proxy ARP",
     "I||ip redirects|Enable sending ICMP Redirect messages",
     "I||ip unreachables|Enable sending ICMP Unreachable messages",

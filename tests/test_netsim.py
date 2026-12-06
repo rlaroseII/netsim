@@ -496,6 +496,203 @@ class Consoles(unittest.TestCase):
         self.assertIn('Press RETURN to get started!', out)
 
 
+OSPF_LAN = """lab ospf-lan
+device R1 router at 0 0
+device R2 router at 12 0
+device R3 router at 24 0
+device R4 router at 36 0
+device SW1 switch at 18 8
+link R1 Gi0/0 SW1 Fa0/1
+link R2 Gi0/0 SW1 Fa0/2
+link R3 Gi0/0 SW1 Fa0/3
+link R4 Gi0/0 SW1 Fa0/4
+"""
+for i in range(1, 5):
+    OSPF_LAN += """config R%d
+hostname R%d
+interface Loopback0
+ ip address %d.%d.%d.%d 255.255.255.255
+interface GigabitEthernet0/0
+ ip address 10.0.0.%d 255.255.255.0
+ no shutdown
+router ospf 1
+ network 10.0.0.0 0.0.0.255 area 0
+ network %d.%d.%d.%d 0.0.0.0 area 0
+end
+""" % (i, i, i, i, i, i, i, i, i, i, i)
+
+
+class Ospf(unittest.TestCase):
+
+    def test_dr_bdr_and_2way(self):
+        lab(OSPF_LAN)
+        out = ex('R1', 'show ip ospf neighbor')
+        # the highest router IDs (loopbacks): R4 DR, R3 BDR; R1 and R2 stay 2WAY
+        self.assertRegex(out, r'4\.4\.4\.4 +1 +FULL/DR ')
+        self.assertRegex(out, r'3\.3\.3\.3 +1 +FULL/BDR ')
+        self.assertRegex(out, r'2\.2\.2\.2 +1 +2WAY/DROTHER ')
+        self.assertIn('Neighbor ID     Pri   State           Dead Time   Address         Interface', out)
+
+    def test_priority(self):
+        lab(OSPF_LAN)
+        ex('R4', 'conf t', 'int g0/0', 'ip ospf priority 0')
+        ex('R1', 'conf t', 'int g0/0', 'ip ospf priority 200')
+        out = ex('R2', 'show ip ospf neighbor')
+        self.assertRegex(out, r'1\.1\.1\.1 +200 +FULL/DR ')
+        self.assertRegex(out, r'4\.4\.4\.4 +0 +2WAY/DROTHER ')
+        self.assertRegex(ex('R4', 'show ip ospf interface brief'), r'Gi0/0 +1 +0 +10\.0\.0\.4/24 +1 +DROTH')
+
+    def test_routes_and_loopbacks(self):
+        lab(OSPF_LAN)
+        out = ex('R1', 'show ip route ospf')
+        self.assertRegex(out, r'O        4\.4\.4\.4 \[110/2\] via 10\.0\.0\.4, \d\d:\d\d:\d\d, GigabitEthernet0/0')
+
+    def test_router_id(self):
+        lab(OSPF_LAN)
+        out = ex('R1', 'conf t', 'router ospf 1', 'router-id 9.9.9.9')
+        self.assertIn('% OSPF: Reload or use "clear ip ospf process" command, for this to take effect', out)
+        self.assertIn('Router ID 1.1.1.1', ex('R1', 'show ip protocols'))
+        ex('R1', 'clear ip ospf process', 'yes')
+        self.assertIn('Router ID 9.9.9.9', ex('R1', 'show ip protocols'))
+        self.assertIn('9.9.9.9', ex('R2', 'show ip ospf neighbor'))
+
+    def test_mismatches(self):
+        lab(OSPF_LAN)
+        ex('R2', 'conf t', 'int g0/0', 'ip ospf hello-interval 5')
+        self.assertNotIn('2.2.2.2', ex('R1', 'show ip ospf neighbor'))
+        lab(OSPF_LAN)
+        ex('R2', 'conf t', 'router ospf 1', 'no network 10.0.0.0 0.0.0.255 area 0', 'network 10.0.0.0 0.0.0.255 area 1')
+        self.assertNotIn('2.2.2.2', ex('R1', 'show ip ospf neighbor'))
+        lab(OSPF_LAN)
+        ex('R2', 'conf t', 'router ospf 1', 'passive-interface g0/0')
+        self.assertNotIn('2.2.2.2', ex('R1', 'show ip ospf neighbor'))
+        self.assertIn('Passive Interface(s):\n    GigabitEthernet0/0\n', ex('R2', 'show ip protocols'))
+
+    def test_config_and_reload(self):
+        lab(OSPF_LAN)
+        ex('R1', 'conf t', 'int g0/0', 'ip ospf cost 50', 'router ospf 1', 'router-id 1.1.1.1', 'passive-interface lo0')
+        run = ex('R1', 'show running-config')
+        self.assertIn('router ospf 1\n router-id 1.1.1.1\n passive-interface Loopback0\n'
+                      ' network 10.0.0.0 0.0.0.255 area 0\n network 1.1.1.1 0.0.0.0 area 0\n!\n', run)
+        self.assertIn(' ip ospf cost 50\n', run)
+        ex('R1', 'write', 'reload')
+        self.assertEqual(ex('R1', 'show running-config'), run)
+        self.assertRegex(ex('R1', 'show ip route ospf'), r'\[110/51\]')
+
+
+OSPF_LINE = """lab ospf-line
+device R1 router at 2 0
+device R2 router at 22 0
+device R3 router at 42 0
+device PC1 pc at 0 8 ip 10.1.1.10/24 gw 10.1.1.1
+device PC3 pc at 40 8 ip 10.3.3.10/24 gw 10.3.3.1
+link R1 Gi0/0 R2 Gi0/0
+link R2 Gi0/1 R3 Gi0/1
+link R1 Gi0/1 R3 Gi0/0
+link R1 Gi0/2 PC1 eth0
+link R3 Gi0/2 PC3 eth0
+config R1
+hostname R1
+interface GigabitEthernet0/0
+ ip address 10.0.12.1 255.255.255.252
+ no shutdown
+interface GigabitEthernet0/1
+ ip address 10.0.13.1 255.255.255.252
+ no shutdown
+interface GigabitEthernet0/2
+ ip address 10.1.1.1 255.255.255.0
+ no shutdown
+router ospf 1
+ router-id 1.1.1.1
+ network 10.0.0.0 0.255.255.255 area 0
+ passive-interface GigabitEthernet0/2
+end
+config R2
+hostname R2
+interface GigabitEthernet0/0
+ ip address 10.0.12.2 255.255.255.252
+ no shutdown
+interface GigabitEthernet0/1
+ ip address 10.0.23.1 255.255.255.252
+ no shutdown
+router ospf 1
+ router-id 2.2.2.2
+ network 10.0.0.0 0.255.255.255 area 0
+end
+config R3
+hostname R3
+interface GigabitEthernet0/0
+ ip address 10.0.13.2 255.255.255.252
+ no shutdown
+interface GigabitEthernet0/1
+ ip address 10.0.23.2 255.255.255.252
+ no shutdown
+interface GigabitEthernet0/2
+ ip address 10.3.3.1 255.255.255.0
+ no shutdown
+router ospf 1
+ router-id 3.3.3.3
+ network 10.0.0.0 0.255.255.255 area 0
+ passive-interface GigabitEthernet0/2
+end
+"""
+
+
+class OspfPaths(unittest.TestCase):
+
+    def setUp(self):
+        lab(OSPF_LINE)
+
+    def test_shortest_and_equal_cost(self):
+        out = ex('R1', 'show ip route ospf')
+        self.assertRegex(out, r'O        10\.3\.3\.0/24 \[110/2\] via 10\.0\.13\.2, [\d:]+, GigabitEthernet0/1\n')
+        self.assertRegex(out, r'O        10\.0\.23\.0/30 \[110/2\] via 10\.0\.12\.2, [\d:]+, GigabitEthernet0/0\n'
+                              r' {22}\[110/2\] via 10\.0\.13\.2, [\d:]+, GigabitEthernet0/1\n')
+        self.assertIn('bytes=32', ex('PC1', 'ping 10.3.3.10'))
+
+    def test_cost_moves_the_path(self):
+        ex('R1', 'conf t', 'int g0/1', 'ip ospf cost 10')
+        self.assertRegex(ex('R1', 'show ip route ospf'), r'10\.3\.3\.0/24 \[110/3\] via 10\.0\.12\.2')
+
+    def test_failover(self):
+        ex('R1', 'conf t', 'int g0/1', 'shutdown')
+        self.assertRegex(ex('R1', 'show ip route ospf'), r'10\.3\.3\.0/24 \[110/3\] via 10\.0\.12\.2')
+        self.assertIn('bytes=32', ex('PC1', 'ping 10.3.3.10'))
+
+    def test_default_originate(self):
+        ex('R1', 'conf t', 'int lo1', 'ip address 203.0.113.2 255.255.255.255', 'ip route 0.0.0.0 0.0.0.0 Loopback1',
+           'router ospf 1', 'default-information originate')
+        out = ex('R3', 'show ip route')
+        self.assertIn('Gateway of last resort is 10.0.13.1 to network 0.0.0.0', out)
+        self.assertRegex(out, r'O\*E2  0\.0\.0\.0/0 \[110/1\] via 10\.0\.13\.1, [\d:]+, GigabitEthernet0/0')
+
+    def test_inter_area(self):
+        ex('R3', 'conf t', 'router ospf 1', 'no network 10.0.0.0 0.255.255.255 area 0',
+           'network 10.0.13.0 0.0.0.3 area 0', 'network 10.0.23.0 0.0.0.3 area 0', 'network 10.3.3.0 0.0.0.255 area 1')
+        self.assertRegex(ex('R1', 'show ip route ospf'), r'O IA     10\.3\.3\.0/24 \[110/2\]')
+
+    def test_network_type_mismatch(self):
+        ex('R2', 'conf t', 'int g0/1', 'ip ospf network point-to-point')
+        self.assertIn('2.2.2.2', ex('R3', 'show ip ospf neighbor'))
+        self.assertNotRegex(ex('R3', 'show ip route ospf'), r'via 10\.0\.23\.1')
+
+    def test_adjacency_messages(self):
+        c = Console(NETSIM, 'R1', ENV)
+        try:
+            c.line('')
+            c.line('en')
+            c.line('conf t')
+            c.line('int g0/0')
+            out = clean(c.line('shutdown', 2.5))
+            self.assertIn('%OSPF-5-ADJCHG: Process 1, Nbr 2.2.2.2 on GigabitEthernet0/0 from FULL to DOWN, '
+                          'Neighbor Down: Interface down or detached', out)
+            out = clean(c.line('no shutdown', 5))
+            self.assertIn('%OSPF-5-ADJCHG: Process 1, Nbr 2.2.2.2 on GigabitEthernet0/0 from LOADING to FULL, '
+                          'Loading Done', out)
+        finally:
+            c.close()
+
+
 class Diagram(unittest.TestCase):
 
     def test_draws(self):

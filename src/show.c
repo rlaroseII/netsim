@@ -9,7 +9,6 @@
 #include <strings.h>
 #include <time.h>
 
-int net_rib(const Device *d, uint32_t *net, uint32_t *mask, uint32_t *nh, int *ifidx, int *ad, char *code, int max);
 int cdp_neighbor(const Device *d, int i, const Device **nd, int *nif);
 
 /* --- small things ---------------------------------------------------------------------------- */
@@ -134,6 +133,7 @@ static void iface_text(Buf *b, const Device *d, int i)
         buf_printf(b, " ip address %s %s\n", ip, m);
     } else
         buf_adds(b, " no ip address\n");
+    ospf_if_text(b, d, i);
     if (f->shutdown)
         buf_adds(b, " shutdown\n");
     if (f->kind == IF_PHYS && d->type == DEV_ROUTER) {
@@ -183,16 +183,15 @@ char *config_text(Device *d)
     if (sw)
         buf_adds(&b, "spanning-tree mode pvst\nspanning-tree extend system-id\n!\n"
                      "vlan internal allocation policy ascending\n!\n");
-    /* physical ports first, then the rest in order */
-    for (int pass = 0; pass < 2; pass++)
+    /* loopbacks, then physical ports (each with its subinterfaces), then the rest */
+    for (int pass = 0; pass < 3; pass++)
         for (int i = 0; i < d->nif; i++) {
             const Iface *f = &d->ifs[i];
-            if (!f->exists || (pass == 0) != (f->kind == IF_PHYS || f->kind == IF_SUB))
-                continue;
-            if (pass == 0 && f->kind == IF_SUB)
+            int p = f->kind == IF_LOOP ? 0 : f->kind == IF_PHYS ? 1 : f->kind == IF_SUB ? -1 : 2;
+            if (!f->exists || p != pass)
                 continue;
             iface_text(&b, d, i);
-            if (pass == 0)
+            if (pass == 1)
                 for (int k = 0; k < d->nif; k++)
                     if (d->ifs[k].exists && d->ifs[k].kind == IF_SUB && d->ifs[k].parent == i)
                         iface_text(&b, d, k);
@@ -205,6 +204,7 @@ char *config_text(Device *d)
         }
         buf_adds(&b, "ip http server\nip http secure-server\n!\n");
     } else {
+        ospf_text(&b, d);
         buf_adds(&b, "ip forward-protocol nd\n!\nno ip http server\nno ip http secure-server\n!\n");
         for (int i = 0; i < d->nroutes; i++) {
             const StaticRoute *r = &d->routes[i];
@@ -685,25 +685,48 @@ static uint32_t classful(uint32_t net)
     return a < 128 ? 0xff000000u : a < 192 ? 0xffff0000u : a < 224 ? 0xffffff00u : 0xffffffffu;
 }
 
-static void route_line(Session *s, Device *d, uint32_t net, uint32_t mask, uint32_t nh, int ifidx, int ad, char code,
-                       int sub, int show_len)
+static void route_age(time_t since, char *b, size_t n)
 {
-    char c[4] = { code, 0, 0, 0 };
-    if (code == 'S' && mask == 0)
-        c[1] = '*';
+    long t = (long)(time(NULL) - since);
+    if (t < 0)
+        t = 0;
+    if (t < 86400)
+        snprintf(b, n, "%02ld:%02ld:%02ld", t / 3600, t / 60 % 60, t % 60);
+    else
+        snprintf(b, n, "%ldd%02ldh", t / 86400, t / 3600 % 24);
+}
+
+static void route_line(Session *s, Device *d, const Route *r, int sub, int show_len)
+{
+    char c[8];
+    if (r->code == 'O')
+        snprintf(c, sizeof c, "O%s%s", r->cand ? "*" : r->ia ? " " : "", r->e2 ? "E2" : r->ia ? "IA" : "");
+    else
+        snprintf(c, sizeof c, "%c%s", r->code, r->cand ? "*" : "");
     char ip[16], h[16];
-    ip_str(net, ip);
+    ip_str(r->net, ip);
     Buf b = {0};
     buf_printf(&b, "%-*s%s", sub ? 9 : 6, c, ip);
     if (show_len)
-        buf_printf(&b, "/%d", mask_len(mask));
-    if (code == 'S' && nh) {
-        ip_str(nh, h);
-        buf_printf(&b, " [%d/0] via %s", ad, h);
-        if (ifidx >= 0)
-            buf_printf(&b, ", %s", d->ifs[ifidx].name);
+        buf_printf(&b, "/%d", mask_len(r->mask));
+    if (r->code == 'O') {
+        char age[24];
+        route_age(r->since, age, sizeof age);
+        size_t col = b.len + 1;
+        ip_str(r->nh, h);
+        buf_printf(&b, " [%d/%d] via %s, %s, %s", r->ad, r->metric, h, age, d->ifs[r->ifidx].name);
+        for (int k = 0; k < r->nalt; k++) {
+            ip_str(r->alt_nh[k], h);
+            buf_printf(&b, "\n%*s[%d/%d] via %s, %s, %s", (int)col, "", r->ad, r->metric, h, age,
+                       d->ifs[r->alt_if[k]].name);
+        }
+    } else if (r->code == 'S' && r->nh) {
+        ip_str(r->nh, h);
+        buf_printf(&b, " [%d/0] via %s", r->ad, h);
+        if (r->ifidx >= 0)
+            buf_printf(&b, ", %s", d->ifs[r->ifidx].name);
     } else {
-        buf_printf(&b, " is directly connected, %s", ifidx >= 0 ? d->ifs[ifidx].name : "");
+        buf_printf(&b, " is directly connected, %s", r->ifidx >= 0 ? d->ifs[r->ifidx].name : "");
     }
     outf(s, "%s\n", b.s);
     buf_free(&b);
@@ -724,7 +747,9 @@ int sh_ip_route(Session *s, char **v, int n, int neg)
                "ICMP redirect cache is empty\n");
         return 0;
     }
-    char filter = n == 4 ? (v[3][0] == 's' ? 'S' : 'C') : 0;
+    char filter = 0;
+    if (n == 4)
+        filter = v[3][0] == 's' ? 'S' : v[3][0] == 'o' ? 'O' : 'C';
     out(s, "Codes: L - local, C - connected, S - static, R - RIP, M - mobile, B - BGP\n"
            "       D - EIGRP, EX - EIGRP external, O - OSPF, IA - OSPF inter area \n"
            "       N1 - OSPF NSSA external type 1, N2 - OSPF NSSA external type 2\n"
@@ -733,78 +758,74 @@ int sh_ip_route(Session *s, char **v, int n, int neg)
            "       ia - IS-IS inter area, * - candidate default, U - per-user static route\n"
            "       o - ODR, P - periodic downloaded static route, H - NHRP, l - LISP\n"
            "       + - replicated route, % - next hop override\n\n");
-    uint32_t net[256], mask[256], nh[256];
-    int ifi[256], ad[256];
-    char code[256];
-    int nr = net_rib(d, net, mask, nh, ifi, ad, code, 256);
+    Route rt[256];
+    int nr = net_rib(d, rt, 256);
     int def = -1;
     for (int i = 0; i < nr; i++)
-        if (mask[i] == 0 && net[i] == 0)
+        if (rt[i].mask == 0 && rt[i].net == 0)
             def = i;
     if (def >= 0) {
         char h[16];
-        ip_str(nh[def], h);
-        outf(s, "Gateway of last resort is %s to network 0.0.0.0\n\n", nh[def] ? h : "0.0.0.0");
+        ip_str(rt[def].nh, h);
+        outf(s, "Gateway of last resort is %s to network 0.0.0.0\n\n", rt[def].nh ? h : "0.0.0.0");
     } else
         out(s, "Gateway of last resort is not set\n\n");
-    /* sort by address, then prefix length */
     int ord[256];
     for (int i = 0; i < nr; i++)
         ord[i] = i;
     for (int a = 0; a < nr; a++)
         for (int b = a + 1; b < nr; b++) {
             int x = ord[a], y = ord[b];
-            if (net[y] < net[x] || (net[y] == net[x] && mask[y] < mask[x])) {
+            if (rt[y].net < rt[x].net || (rt[y].net == rt[x].net && rt[y].mask < rt[x].mask)) {
                 ord[a] = y;
                 ord[b] = x;
             }
         }
+#define PICK(r) (!filter || (r).code == filter || (filter == 'C' && (r).code == 'L'))
     int done[256] = { 0 };
-    /* the default and supernets first, as IOS lists 0.0.0.0 at the top */
     for (int a = 0; a < nr; a++) {
         int i = ord[a];
         if (done[i])
             continue;
-        uint32_t cm = classful(net[i]);
-        if (mask[i] < cm) {
-            if (!filter || code[i] == filter)
-                route_line(s, d, net[i], mask[i], nh[i], ifi[i], ad[i], code[i], 0, 1);
+        uint32_t cm = classful(rt[i].net);
+        if (rt[i].mask < cm) {
+            if (PICK(rt[i]))
+                route_line(s, d, &rt[i], 0, 1);
             done[i] = 1;
             continue;
         }
         /* everything in this classful network */
-        uint32_t major = net[i] & cm;
+        uint32_t major = rt[i].net & cm;
         int grp[256], ng = 0;
         for (int b = a; b < nr; b++) {
             int j = ord[b];
-            if (done[j] || (net[j] & cm) != major || mask[j] < cm)
-                continue;
-            grp[ng++] = j;
+            if (!done[j] && (rt[j].net & cm) == major && rt[j].mask >= cm)
+                grp[ng++] = j;
         }
         uint32_t masks[32];
         int nm = 0;
         for (int g = 0; g < ng; g++) {
             int seen = 0;
             for (int q = 0; q < nm; q++)
-                if (masks[q] == mask[grp[g]])
+                if (masks[q] == rt[grp[g]].mask)
                     seen = 1;
             if (!seen && nm < 32)
-                masks[nm++] = mask[grp[g]];
+                masks[nm++] = rt[grp[g]].mask;
         }
         char mj[16];
         ip_str(major, mj);
         /* the header counts the whole table; a filter only picks the lines */
         int pick[256], np = 0;
         for (int g = 0; g < ng; g++)
-            if (!filter || code[grp[g]] == filter || (filter == 'C' && code[grp[g]] == 'L'))
+            if (PICK(rt[grp[g]]))
                 pick[np++] = grp[g];
         for (int g = 0; g < ng; g++)
             done[grp[g]] = 1;
         done[i] = 1;
         if (!np)
             continue;
-        if (ng == 1 && mask[grp[0]] == cm) {
-            route_line(s, d, net[grp[0]], mask[grp[0]], nh[grp[0]], ifi[grp[0]], ad[grp[0]], code[grp[0]], 0, 1);
+        if (ng == 1 && rt[grp[0]].mask == cm) {
+            route_line(s, d, &rt[grp[0]], 0, 1);
             continue;
         }
         if (nm == 1)
@@ -812,9 +833,9 @@ int sh_ip_route(Session *s, char **v, int n, int neg)
         else
             outf(s, "      %s/%d is variably subnetted, %d subnets, %d masks\n", mj, mask_len(cm), ng, nm);
         for (int g = 0; g < np; g++)
-            route_line(s, d, net[pick[g]], mask[pick[g]], nh[pick[g]], ifi[pick[g]], ad[pick[g]], code[pick[g]], 1,
-                       nm > 1);
+            route_line(s, d, &rt[pick[g]], 1, nm > 1);
     }
+#undef PICK
     return 0;
 }
 
