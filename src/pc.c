@@ -247,7 +247,7 @@ static void curl(Session *s, const char *url)
         Device *who = NULL;
         for (int i = 0; i < LAB.ndev; i++)
             for (int k = 0; k < LAB.devs[i].nif; k++)
-                if (LAB.devs[i].ifs[k].ip_set && LAB.devs[i].ifs[k].ip == ip)
+                if (LAB.devs[i].ifs[k].ip_set && LAB.devs[i].ifs[k].ip == (r.from ? r.from : ip))
                     who = &LAB.devs[i];
         outf(s, "served by %s\n", who ? who->name : host);
     } else if (st == 1 || st == 2)

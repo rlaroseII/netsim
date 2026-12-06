@@ -94,8 +94,27 @@ uint32_t ospf_rid(Device *d)
     return r;
 }
 
+/*
+ * DR and BDR are not preempted: once elected they keep the job while
+ * they stay on the segment, whatever priority or router ID comes along.
+ * held[] remembers who has it (by device and interface).
+ */
+typedef struct {
+    int dev, ifidx, role;
+} Held;
+static Held *held;
+static int nheld;
+
+static void release(int dev)
+{
+    for (int k = 0; k < nheld; k++)
+        if (held[k].dev == dev)
+            held[k--] = held[--nheld];
+}
+
 void ospf_clear(Device *d)
 {
+    release(dev_index(d));
     d->ospf.rid = 0;
     ospf_rid(d);
 }
@@ -181,6 +200,10 @@ static void build(void)
         }
     }
     /* DR and BDR, as each interface sees its segment */
+    Held *old = held;
+    int nold = nheld;
+    held = NULL;
+    nheld = 0;
     for (int a = 0; a < NT; a++) {
         OI *x = &T[a];
         if (x->p2p) {
@@ -193,38 +216,56 @@ static void build(void)
         for (int k = 0; k < x->nn; k++)
             if (T[x->nbr[k]].prio > 0)
                 cand[nc++] = x->nbr[k];
-        int dr = -1, bdr = -1;
-        for (int k = 0; k < nc; k++) {
-            OI *c = &T[cand[k]];
-            if (dr < 0 || c->prio > T[dr].prio || (c->prio == T[dr].prio && c->rid > T[dr].rid))
-                dr = cand[k];
-        }
-        for (int k = 0; k < nc; k++) {
-            if (cand[k] == dr)
-                continue;
-            OI *c = &T[cand[k]];
-            if (bdr < 0 || c->prio > T[bdr].prio || (c->prio == T[bdr].prio && c->rid > T[bdr].rid))
-                bdr = cand[k];
-        }
-        /* alone on its segment: it is DR of nothing until someone comes */
+        /* who holds the jobs from before (still here, still eligible) */
+        int hdr = -1, hbdr = -1;
+        for (int k = 0; k < nc; k++)
+            for (int h = 0; h < nold; h++)
+                if (old[h].dev == T[cand[k]].dev && old[h].ifidx == T[cand[k]].ifidx) {
+                    if (old[h].role == 1)
+                        hdr = cand[k];
+                    else
+                        hbdr = cand[k];
+                }
+        /* the DR stays; without one the BDR takes over; without either, the best */
+        int dr = hdr >= 0 ? hdr : hbdr, bdr = hdr >= 0 ? hbdr : -1;
+        if (dr < 0)
+            for (int k = 0; k < nc; k++) {
+                OI *c = &T[cand[k]];
+                if (dr < 0 || c->prio > T[dr].prio || (c->prio == T[dr].prio && c->rid > T[dr].rid))
+                    dr = cand[k];
+            }
+        if (bdr < 0)
+            for (int k = 0; k < nc; k++) {
+                if (cand[k] == dr)
+                    continue;
+                OI *c = &T[cand[k]];
+                if (bdr < 0 || c->prio > T[bdr].prio || (c->prio == T[bdr].prio && c->rid > T[bdr].rid))
+                    bdr = cand[k];
+            }
+        /* alone on its segment: DR of nothing until someone comes */
         if (!x->nn) {
             x->role = x->prio > 0 ? 1 : 0;
             if (x->prio > 0) {
                 x->dr = x->rid;
                 x->dr_ip = LAB.devs[x->dev].ifs[x->ifidx].ip;
             }
-            continue;
+        } else {
+            x->role = dr == a ? 1 : bdr == a ? 2 : 0;
+            if (dr >= 0) {
+                x->dr = T[dr].rid;
+                x->dr_ip = LAB.devs[T[dr].dev].ifs[T[dr].ifidx].ip;
+            }
+            if (bdr >= 0) {
+                x->bdr = T[bdr].rid;
+                x->bdr_ip = LAB.devs[T[bdr].dev].ifs[T[bdr].ifidx].ip;
+            }
         }
-        x->role = dr == a ? 1 : bdr == a ? 2 : 0;
-        if (dr >= 0) {
-            x->dr = T[dr].rid;
-            x->dr_ip = LAB.devs[T[dr].dev].ifs[T[dr].ifidx].ip;
-        }
-        if (bdr >= 0) {
-            x->bdr = T[bdr].rid;
-            x->bdr_ip = LAB.devs[T[bdr].dev].ifs[T[bdr].ifidx].ip;
+        if (x->role == 1 || x->role == 2) {
+            held = xrealloc(held, (size_t)(nheld + 1) * sizeof *held);
+            held[nheld++] = (Held){ x->dev, x->ifidx, x->role };
         }
     }
+    free(old);
 }
 
 /* the state x has with its neighbor y: 1 FULL, 0 2WAY */
@@ -419,6 +460,7 @@ time_t ospf_topo_time;      /* the last time adjacencies changed (or the lab loa
 
 void ospf_forget(void)
 {
+    nheld = 0;
     nseen = 0;
     ospf_topo_time = time(NULL);
 }

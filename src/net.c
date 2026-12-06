@@ -780,8 +780,9 @@ int net_connect(Device *src, uint32_t dst, int proto, int port, PingResult *r)
         return 3;
     static int eph = 49152;
     eph = eph >= 65000 ? 49152 : eph + 1;
-    /* a connection tries a few times, as TCP does: ARP has time to finish */
-    for (int attempt = 0; attempt < 3; attempt++) {
+    /* a connection tries a few times, as TCP does: ARP has time to finish
+     * (each cold hop drops one try, there and back) */
+    for (int attempt = 0; attempt < 8; attempt++) {
         Packet p = { src_ip, dst, proto, eph, port, 0, 0 };
         Packet orig = p;
         Device *who;
@@ -793,8 +794,10 @@ int net_connect(Device *src, uint32_t dst, int proto, int port, PingResult *r)
         if (miss)
             continue;
         if (st == FW_DELIVERED) {
+            uint32_t reached = p.dst;   /* after any NAT on the way */
             int ok = answer(who, &p, src, src_ip, proto);
             buf_free(&path);
+            r->from = reached;
             if (ok)
                 return 0;
             continue;

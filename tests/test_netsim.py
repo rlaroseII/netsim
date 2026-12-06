@@ -533,13 +533,26 @@ class Ospf(unittest.TestCase):
         self.assertRegex(out, r'2\.2\.2\.2 +1 +2WAY/DROTHER ')
         self.assertIn('Neighbor ID     Pri   State           Dead Time   Address         Interface', out)
 
+    def test_ip_ospf_makes_the_process(self):
+        lab(OSPF_LAN)
+        ex('R1', 'conf t', 'no router ospf 1', 'interface range g0/0 - 1', 'ip ospf 1 area 0')
+        self.assertIn('router ospf 1\n', ex('R1', 'show running-config'))
+        self.assertRegex(ex('R1', 'show ip ospf neighbor'), r'FULL')
+
     def test_priority(self):
         lab(OSPF_LAN)
         ex('R4', 'conf t', 'int g0/0', 'ip ospf priority 0')
         ex('R1', 'conf t', 'int g0/0', 'ip ospf priority 200')
+        # priority 0 gives up the DR's job (the BDR takes it); 200 preempts nothing
         out = ex('R2', 'show ip ospf neighbor')
-        self.assertRegex(out, r'1\.1\.1\.1 +200 +FULL/DR ')
-        self.assertRegex(out, r'4\.4\.4\.4 +0 +2WAY/DROTHER ')
+        self.assertRegex(out, r'3\.3\.3\.3 +1 +FULL/DR ')
+        self.assertRegex(out, r'1\.1\.1\.1 +200 +FULL/DROTHER ')
+        self.assertRegex(ex('R1', 'show ip ospf neighbor'), r'4\.4\.4\.4 +0 +2WAY/DROTHER ')
+        self.assertIn('State BDR, Priority 1', ex('R2', 'show ip ospf interface g0/0'))
+        # until the DR and the BDR restart
+        ex('R3', 'clear ip ospf process', 'yes')
+        ex('R2', 'clear ip ospf process', 'yes')
+        self.assertRegex(ex('R3', 'show ip ospf neighbor'), r'1\.1\.1\.1 +200 +FULL/DR ')
         self.assertRegex(ex('R4', 'show ip ospf interface brief'), r'Gi0/0 +1 +0 +10\.0\.0\.4/24 +1 +DROTH')
 
     def test_routes_and_loopbacks(self):
@@ -811,6 +824,9 @@ class Nat(unittest.TestCase):
         self.assertIn('bytes=32', ex('WEB', 'ping 203.0.113.5'))
         self.assertIn('--- 203.0.113.5        192.168.1.20       ---                ---', ex('R1', 'show ip nat translations'))
         self.assertIn('ip nat inside source static 192.168.1.20 203.0.113.5\n', ex('R1', 'show running-config'))
+        self.assertIn('Network address translation is enabled, interface in domain inside',
+                      ex('R1', 'show ip interface g0/0'))
+        self.assertIn('Outgoing access list is not set', ex('R1', 'show ip interface g0/0'))
 
     def test_pool_runs_out(self):
         ex('R1', 'conf t', 'ip nat pool ONE 203.0.113.9 203.0.113.9 netmask 255.255.255.252',
@@ -1003,6 +1019,13 @@ class EtherChannel(unittest.TestCase):
     def test_mismatch_suspends(self):
         ex('SW2', 'conf t', 'int fa0/24', 'switchport access vlan 10')
         self.assertNotIn('Fa0/24(P)', self.bundle('active', 'active'))
+
+    def test_trunk_shows_the_bundle(self):
+        self.bundle('active', 'active')
+        ex('SW2', 'conf t', 'int po1', 'switchport mode trunk')
+        out = ex('SW2', 'show interfaces trunk')
+        self.assertIn('Po1         on               802.1q         trunking      1\n', out)
+        self.assertNotIn('Fa0/23', out)
 
     def test_po_config(self):
         self.bundle('active', 'active')

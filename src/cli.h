@@ -74,6 +74,7 @@ int c_username(Session *s, char **v, int n, int neg);
 int c_crypto_key(Session *s, char **v, int n, int neg);
 int c_ssh_version(Session *s, char **v, int n, int neg);
 int sh_ip_ssh(Session *s, char **v, int n, int neg);
+int sh_ip_interface(Session *s, char **v, int n, int neg);
 int sh_privilege(Session *s, char **v, int n, int neg);
 int sh_users(Session *s, char **v, int n, int neg);
 int c_telnet(Session *s, char **v, int n, int neg);

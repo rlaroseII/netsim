@@ -154,6 +154,20 @@ static int targets(Session *s, int *l)
 int c_ip_ospf(Session *s, char **v, int n, int neg)
 {
     int l[MAX_IF], nl = targets(s, l);
+    Device *d = s->dev;
+    if (!neg && strcmp(v[2], "cost") && strcmp(v[2], "priority") && strcmp(v[2], "hello-interval") &&
+        strcmp(v[2], "dead-interval") && strcmp(v[2], "network")) {
+        /* ip ospf PID area A: the process comes into being, as router ospf PID would make it */
+        int pid = atoi(v[2]);
+        if (d->ospf.pid && d->ospf.pid != pid) {
+            outf(s, "%% netsim simulates one OSPF process per router (ospf %d is configured)\n", d->ospf.pid);
+            return 0;
+        }
+        if (!d->ospf.pid) {
+            d->ospf.pid = pid;
+            d->ospf.ref_bw = 100;
+        }
+    }
     for (int k = 0; k < nl; k++) {
         Iface *f = &s->dev->ifs[l[k]];
         const char *what = v[2];

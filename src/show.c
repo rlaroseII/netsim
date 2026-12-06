@@ -430,6 +430,96 @@ int sh_interfaces(Session *s, char **v, int n, int neg)
     return 0;
 }
 
+static void show_ip_if(Session *s, int i)
+{
+    Device *d = s->dev;
+    Iface *f = &d->ifs[i];
+    if (f->errdis[0])
+        outf(s, "%s is down, line protocol is down (err-disabled) \n", f->name);
+    else
+        outf(s, "%s is %s, line protocol is %s \n", f->name, status_str(d, i), if_up(d, i) ? "up" : "down");
+    if (!f->ip_set) {
+        out(s, "  Internet protocol processing disabled\n");
+        return;
+    }
+    char ip[16];
+    ip_str(f->ip, ip);
+    outf(s, "  Internet address is %s/%d\n", ip, mask_len(f->mask));
+    out(s, "  Broadcast address is 255.255.255.255\n");
+    outf(s, "  Address determined by %s\n", f->ip_dhcp ? "DHCP" : "non-volatile memory");
+    out(s, "  MTU is 1500 bytes\n");
+    if (!f->helper[0][0])
+        out(s, "  Helper address is not set\n");
+    else {
+        int nh = 0;
+        while (nh < 4 && f->helper[nh][0])
+            nh++;
+        outf(s, "  Helper address%s %s", nh > 1 ? "es are" : " is", f->helper[0]);
+        for (int k = 1; k < nh; k++)
+            outf(s, "\n                    %s", f->helper[k]);
+        out(s, "\n");
+    }
+    out(s, "  Directed broadcast forwarding is disabled\n");
+    long area;
+    if (d->ospf.pid && ospf_enabled_if(d, i, &area))
+        out(s, "  Multicast reserved groups joined: 224.0.0.5 224.0.0.6\n");
+    out(s, "  Outgoing Common access list is not set \n");
+    outf(s, "  Outgoing access list is %s\n", f->acl_out[0] ? f->acl_out : "not set");
+    out(s, "  Inbound Common access list is not set \n");
+    outf(s, "  Inbound  access list is %s\n", f->acl_in[0] ? f->acl_in : "not set");
+    out(s, "  Proxy ARP is enabled\n"
+           "  Local Proxy ARP is disabled\n"
+           "  Security level is default\n"
+           "  Split horizon is enabled\n"
+           "  ICMP redirects are always sent\n"
+           "  ICMP unreachables are always sent\n"
+           "  ICMP mask replies are never sent\n"
+           "  IP fast switching is enabled\n"
+           "  IP Flow switching is disabled\n"
+           "  IP CEF switching is enabled\n"
+           "  IP CEF switching turbo vector\n"
+           "  IP Null turbo vector\n"
+           "  Associated unicast routing topologies:\n"
+           "        Topology \"base\", operation state is ");
+    out(s, if_up(d, i) ? "UP\n" : "DOWN\n");
+    out(s, "  IP multicast fast switching is enabled\n"
+           "  IP multicast distributed fast switching is disabled\n"
+           "  IP route-cache flags are Fast, CEF\n"
+           "  Router Discovery is disabled\n"
+           "  IP output packet accounting is disabled\n"
+           "  IP access violation accounting is disabled\n"
+           "  TCP/IP header compression is disabled\n"
+           "  RTP/IP header compression is disabled\n"
+           "  Probe proxy name replies are disabled\n"
+           "  Policy routing is disabled\n");
+    if (f->nat == NAT_INSIDE || f->nat == NAT_OUTSIDE)
+        outf(s, "  Network address translation is enabled, interface in domain %s\n",
+             f->nat == NAT_INSIDE ? "inside" : "outside");
+    else
+        out(s, "  Network address translation is disabled\n");
+    out(s, "  BGP Policy Mapping is disabled\n"
+           "  Input features: MCI Check\n"
+           "  IPv4 WCCP Redirect outbound is disabled\n"
+           "  IPv4 WCCP Redirect inbound is disabled\n"
+           "  IPv4 WCCP Redirect exclude is disabled\n");
+}
+
+int sh_ip_interface(Session *s, char **v, int n, int neg)
+{
+    (void)neg;
+    Device *d = s->dev;
+    if (n == 4) {
+        int i = if_find(d, v[3]);
+        if (i >= 0)
+            show_ip_if(s, i);
+        return 0;
+    }
+    for (int i = 0; i < d->nif; i++)
+        if (d->ifs[i].exists && d->ifs[i].kind != IF_NIC)
+            show_ip_if(s, i);
+    return 0;
+}
+
 int sh_int_desc(Session *s, char **v, int n, int neg)
 {
     (void)v, (void)n, (void)neg;
@@ -489,35 +579,52 @@ static int active_vlan(const Device *d, int v)
     return vlan_exists(d, v) && (v < 1002 || v > 1005);
 }
 
+/* a trunk as show interfaces trunk lists it: a bundle by its Port-channel, its members not at all;
+ * *m is the interface whose state counts (a Port-channel's first bundled member) */
+static int trunk_row(Device *d, int i, int *m)
+{
+    Iface *f = &d->ifs[i];
+    *m = i;
+    if (f->kind == IF_PO) {
+        int n = atoi(f->name + 12);
+        *m = -1;
+        for (int k = 0; k < d->nif && *m < 0; k++)
+            if (d->ifs[k].chan == n && ec_bundled(d, k))
+                *m = k;
+        return *m >= 0 && if_up(d, *m) && sw_oper_mode(d, *m) == SW_TRUNK;
+    }
+    return f->kind == IF_PHYS && !(f->chan && ec_bundled(d, i)) && if_up(d, i) && sw_oper_mode(d, i) == SW_TRUNK;
+}
+
 int sh_int_trunk(Session *s, char **v, int n, int neg)
 {
     (void)v, (void)n, (void)neg;
     Device *d = s->dev;
-    int any = 0;
+    int any = 0, m;
     for (int i = 0; i < d->nif; i++)
-        if (d->ifs[i].kind == IF_PHYS && if_up(d, i) && sw_oper_mode(d, i) == SW_TRUNK)
+        if (trunk_row(d, i, &m))
             any = 1;
     if (!any)
         return 0;
     static const char *modes[] = { "off", "on", "auto", "desirable" };
     outf(s, "\n%-12s%-17s%-15s%-14s%s\n", "Port", "Mode", "Encapsulation", "Status", "Native vlan");
     for (int i = 0; i < d->nif; i++) {
-        Iface *f = &d->ifs[i];
-        if (f->kind == IF_PHYS && if_up(d, i) && sw_oper_mode(d, i) == SW_TRUNK)
-            outf(s, "%-12s%-17s%-15s%-14s%d\n", f->shortname, f->nonegotiate ? "on" : modes[f->sw_mode],
-                 "802.1q", "trunking", f->native_vlan);
+        if (!trunk_row(d, i, &m))
+            continue;
+        Iface *f = &d->ifs[m];
+        outf(s, "%-12s%-17s%-15s%-14s%d\n", d->ifs[i].shortname, f->nonegotiate ? "on" : modes[f->sw_mode],
+             "802.1q", "trunking", f->native_vlan);
     }
     const char *heads[] = { "Vlans allowed on trunk", "Vlans allowed and active in management domain",
                             "Vlans in spanning tree forwarding state and not pruned" };
     for (int h = 0; h < 3; h++) {
         outf(s, "\n%-12s%s\n", "Port", heads[h]);
         for (int i = 0; i < d->nif; i++) {
-            Iface *f = &d->ifs[i];
-            if (f->kind != IF_PHYS || !if_up(d, i) || sw_oper_mode(d, i) != SW_TRUNK)
+            if (!trunk_row(d, i, &m))
                 continue;
             Buf b = {0};
-            vlan_list_str(f->allowed, h ? active_vlan : NULL, d, &b);
-            outf(s, "%-12s%s\n", f->shortname, b.s);
+            vlan_list_str(d->ifs[m].allowed, h ? active_vlan : NULL, d, &b);
+            outf(s, "%-12s%s\n", d->ifs[i].shortname, b.s);
             buf_free(&b);
         }
     }

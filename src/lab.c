@@ -31,7 +31,7 @@ Lab LAB;
 
 static const char *if_types[][2] = {
     { "GigabitEthernet", "Gi" }, { "FastEthernet", "Fa" }, { "Vlan", "Vl" },
-    { "Loopback", "Lo" }, { "Ethernet", "Et" },
+    { "Loopback", "Lo" }, { "Port-channel", "Po" }, { "Ethernet", "Et" },
 };
 
 static void set_mac(Device *d, int i)
@@ -207,6 +207,7 @@ void vlan_defaults(Device *d)
 void boot_apply(Device *d, const char *config)
 {
     int keys = d->ssh_keys;
+    ospf_clear(d);          /* a restart gives up DR and BDR */
     dev_reset_config(d);
     if (!config)
         return;
@@ -519,6 +520,7 @@ int lab_load(const char *path, char *err, size_t errlen)
     for (int i = 0; i < LAB.ndev; i++)
         LAB.devs[i].config_changed = 0;
     if (rc == 0) {
+        ospf_forget();      /* every router starts together: a fresh election */
         stp_guards();
         dhcp_lab_start();
     }
@@ -703,5 +705,6 @@ int lab_restore_state(void)
     for (int i = 0; i < LAB.ndev; i++)
         LAB.devs[i].config_changed = 0;
     free(text);
+    ospf_forget();
     return 0;
 }

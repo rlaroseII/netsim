@@ -369,7 +369,7 @@ static void connect_to(Session *s, uint32_t ip, int ssh, const char *user)
         outf(s, "Trying %s ... ", ips);
     PingResult r;
     int st = net_connect(d, ip, P_TCP, ssh ? 22 : 23, &r);
-    Device *rd = owner_of(ip);
+    Device *rd = owner_of(st == 0 && r.from ? r.from : ip);
     uint32_t from = source_toward(d, ip);
     if (st == 0 && rd && rd->vty.access_class[0]) {
         Packet p = { from, ip, P_TCP, 49152, ssh ? 22 : 23, 0, 0 };
