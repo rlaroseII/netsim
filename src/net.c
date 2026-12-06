@@ -1,0 +1,786 @@
+/*
+ * The network: whether a port is up, what a switch port negotiates, where
+ * a frame goes (VLANs, trunks, native VLANs), ARP and proxy ARP, MAC
+ * learning, routing tables, ping and traceroute.
+ *
+ * A frame is not simulated bit by bit: a broadcast from an interface is
+ * followed through the switches to every interface that would receive it,
+ * and a unicast takes the same way to the one that answers. Switch loops
+ * do not loop: each switch is visited once per VLAN, as if spanning tree
+ * had blocked the rest.
+ */
+#define _POSIX_C_SOURCE 200809L
+#include "netsim.h"
+
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+
+int net_quiet;
+
+/* --- link state -------------------------------------------------------------------------- */
+
+static int vlan_has_port(const Device *d, int v);
+
+int if_link_up(const Device *d, int i)
+{
+    const Iface *f = &d->ifs[i];
+    if (!f->exists || f->shutdown)
+        return 0;
+    switch (f->kind) {
+    case IF_PHYS:
+    case IF_NIC: {
+        if (f->peer_dev < 0)
+            return 0;
+        const Device *p = &LAB.devs[f->peer_dev];
+        return !p->ifs[f->peer_if].shutdown;
+    }
+    case IF_SUB:
+        return if_link_up(d, f->parent);
+    case IF_SVI:
+        return 1;
+    default:
+        return 1;
+    }
+}
+
+int if_up(const Device *d, int i)
+{
+    const Iface *f = &d->ifs[i];
+    if (!if_link_up(d, i))
+        return 0;
+    if (f->kind == IF_SVI) {
+        int v = atoi(f->name + 4);
+        return vlan_exists(d, v) && vlan_has_port(d, v);
+    }
+    return 1;
+}
+
+int vlan_exists(const Device *d, int v)
+{
+    return v >= 1 && v <= MAX_VLAN && d->vlan_name[v] != NULL;
+}
+
+void vlan_create(Device *d, int v)
+{
+    if (d->vlan_name[v])
+        return;
+    char n[16];
+    snprintf(n, sizeof n, "VLAN%04d", v);
+    d->vlan_name[v] = xstrdup(n);
+}
+
+/* What a switch port is doing: SW_ACCESS or SW_TRUNK (DTP decided). */
+int sw_oper_mode(const Device *d, int i)
+{
+    const Iface *f = &d->ifs[i];
+    if (f->sw_mode == SW_ACCESS || f->sw_mode == SW_TRUNK)
+        return f->sw_mode;
+    if (f->peer_dev < 0 || !if_link_up(d, i))
+        return SW_ACCESS;
+    const Device *p = &LAB.devs[f->peer_dev];
+    if (p->type != DEV_SWITCH)
+        return SW_ACCESS;
+    const Iface *q = &p->ifs[f->peer_if];
+    int pm = q->sw_mode, pn = q->nonegotiate;
+    if (f->sw_mode == SW_DYN_DESIRABLE)
+        return (pm == SW_TRUNK && !pn) || pm == SW_DYN_DESIRABLE || pm == SW_DYN_AUTO ? SW_TRUNK : SW_ACCESS;
+    return pm == SW_DYN_DESIRABLE || (pm == SW_TRUNK && !pn) ? SW_TRUNK : SW_ACCESS;
+}
+
+/* a port that would carry frames for VLAN v */
+static int port_in_vlan(const Device *d, int i, int v)
+{
+    const Iface *f = &d->ifs[i];
+    if (f->kind != IF_PHYS || !if_link_up(d, i))
+        return 0;
+    if (sw_oper_mode(d, i) == SW_TRUNK)
+        return f->allowed[v];
+    return f->access_vlan == v;
+}
+
+static int vlan_has_port(const Device *d, int v)
+{
+    for (int i = 0; i < d->nif; i++)
+        if (port_in_vlan(d, i, v))
+            return 1;
+    return 0;
+}
+
+/* --- frames --------------------------------------------------------------------------------- */
+
+typedef struct {
+    int dev, port;          /* where it arrived (port: -1 for a switch's own SVI) */
+    int vlan;               /* switches: the VLAN it is in */
+    int parent;             /* the node it came from */
+    int endpoint;           /* an L3 interface that received it (index), else -1 */
+} Node;
+
+typedef struct {
+    Node *n;
+    int nn, cap;
+} Flood;
+
+static void fl_push(Flood *f, Node x)
+{
+    if (f->nn == f->cap) {
+        f->cap = f->cap ? f->cap * 2 : 32;
+        f->n = xrealloc(f->n, (size_t)f->cap * sizeof *f->n);
+    }
+    f->n[f->nn++] = x;
+}
+
+static int visited(Flood *f, int dev, int vlan)
+{
+    for (int i = 0; i < f->nn; i++)
+        if (f->n[i].dev == dev && f->n[i].vlan == vlan && f->n[i].endpoint == -1 && LAB.devs[dev].type == DEV_SWITCH)
+            return 1;
+    return 0;
+}
+
+/* a frame arrives on port of dev with an 802.1Q tag (0: none) */
+static void arrive(Flood *f, int dev, int port, int tag, int parent)
+{
+    Device *d = &LAB.devs[dev];
+    if (!if_link_up(d, port))
+        return;
+    Iface *p = &d->ifs[port];
+    if (d->type == DEV_PC) {
+        if (!tag)
+            fl_push(f, (Node){ dev, port, 0, parent, port });
+        return;
+    }
+    if (d->type == DEV_ROUTER) {
+        if (!tag && p->ip_set)
+            fl_push(f, (Node){ dev, port, 0, parent, port });
+        for (int i = 0; i < d->nif; i++) {
+            Iface *s = &d->ifs[i];
+            if (s->exists && s->kind == IF_SUB && s->parent == port && !s->shutdown &&
+                (tag ? s->encap_vlan == tag && !s->encap_native : s->encap_native))
+                fl_push(f, (Node){ dev, port, tag, parent, i });
+        }
+        return;
+    }
+    int v;
+    if (sw_oper_mode(d, port) == SW_TRUNK) {
+        v = tag ? tag : p->native_vlan;
+        if (!p->allowed[v])
+            return;
+    } else {
+        if (tag && tag != p->access_vlan)
+            return;
+        v = p->access_vlan;
+    }
+    if (!vlan_exists(d, v) || visited(f, dev, v))
+        return;
+    int me = f->nn;
+    fl_push(f, (Node){ dev, port, v, parent, -1 });
+    /* the switch's own interface in that VLAN */
+    for (int i = 0; i < d->nif; i++) {
+        Iface *s = &d->ifs[i];
+        if (s->exists && s->kind == IF_SVI && atoi(s->name + 4) == v && if_up(d, i))
+            fl_push(f, (Node){ dev, -1, v, me, i });
+    }
+    for (int i = 0; i < d->nif; i++) {
+        if (i == port || !port_in_vlan(d, i, v))
+            continue;
+        Iface *o = &d->ifs[i];
+        int t = sw_oper_mode(d, i) == SW_TRUNK && v != o->native_vlan ? v : 0;
+        int child = f->nn;
+        (void)child;
+        /* remember which port it left by: a node of its own */
+        fl_push(f, (Node){ dev, i, v, me, -2 });
+        arrive(f, o->peer_dev, o->peer_if, t, f->nn - 1);
+    }
+}
+
+/* everything a broadcast from interface i of d reaches */
+static void flood(Device *d, int i, Flood *f)
+{
+    memset(f, 0, sizeof *f);
+    int di = dev_index(d);
+    Iface *x = &d->ifs[i];
+    fl_push(f, (Node){ di, i, 0, -1, -3 });
+    if (x->kind == IF_SVI) {
+        int v = atoi(x->name + 4);
+        int me = f->nn;
+        fl_push(f, (Node){ di, -1, v, 0, -1 });
+        for (int k = 0; k < d->nif; k++) {
+            if (!port_in_vlan(d, k, v))
+                continue;
+            Iface *o = &d->ifs[k];
+            int t = sw_oper_mode(d, k) == SW_TRUNK && v != o->native_vlan ? v : 0;
+            fl_push(f, (Node){ di, k, v, me, -2 });
+            arrive(f, o->peer_dev, o->peer_if, t, f->nn - 1);
+        }
+        return;
+    }
+    int port = x->kind == IF_SUB ? x->parent : i;
+    int tag = x->kind == IF_SUB && !x->encap_native ? x->encap_vlan : 0;
+    if (x->kind == IF_SUB && !x->encap_vlan)
+        return;
+    if (x->kind == IF_LOOP || !if_up(d, i))
+        return;
+    Iface *p = &d->ifs[port];
+    if (p->peer_dev < 0)
+        return;
+    arrive(f, p->peer_dev, p->peer_if, tag, 0);
+}
+
+/* --- MAC learning ----------------------------------------------------------------------------- */
+
+static void mac_learn(Device *sw, const uint8_t *mac, int vlan, int port)
+{
+    for (int i = 0; i < sw->nmacs; i++)
+        if (!memcmp(sw->macs[i].mac, mac, 6) && sw->macs[i].vlan == vlan) {
+            sw->macs[i].ifidx = port;
+            sw->macs[i].when = time(NULL);
+            return;
+        }
+    sw->macs = xrealloc(sw->macs, (size_t)(sw->nmacs + 1) * sizeof *sw->macs);
+    MacEntry *e = &sw->macs[sw->nmacs++];
+    memcpy(e->mac, mac, 6);
+    e->vlan = vlan;
+    e->ifidx = port;
+    e->when = time(NULL);
+}
+
+static void arp_learn(Device *d, uint32_t ip, const uint8_t *mac, int ifidx)
+{
+    for (int i = 0; i < d->narp; i++)
+        if (d->arp[i].ip == ip) {
+            memcpy(d->arp[i].mac, mac, 6);
+            d->arp[i].ifidx = ifidx;
+            d->arp[i].when = time(NULL);
+            return;
+        }
+    d->arp = xrealloc(d->arp, (size_t)(d->narp + 1) * sizeof *d->arp);
+    ArpEntry *e = &d->arp[d->narp++];
+    e->ip = ip;
+    memcpy(e->mac, mac, 6);
+    e->ifidx = ifidx;
+    e->when = time(NULL);
+}
+
+static int arp_has(const Device *d, uint32_t ip)
+{
+    for (int i = 0; i < d->narp; i++)
+        if (d->arp[i].ip == ip)
+            return 1;
+    return 0;
+}
+
+/* --- routing ------------------------------------------------------------------------------------- */
+
+typedef struct {
+    uint32_t net, mask, nh;
+    int ifidx;
+    int ad;
+    char code;              /* C L S */
+} Rt;
+
+static int rib(const Device *d, Rt *out, int max);
+
+/* the best route to dst in a table: longest prefix */
+static const Rt *best(const Rt *t, int n, uint32_t dst)
+{
+    const Rt *b = NULL;
+    for (int i = 0; i < n; i++)
+        if ((dst & t[i].mask) == t[i].net && (!b || t[i].mask > b->mask || (t[i].mask == b->mask && t[i].ad < b->ad)))
+            b = &t[i];
+    return b;
+}
+
+/* where a static route leads, if it can be used: its exit interface */
+static int static_exit(const Device *d, const StaticRoute *r, const Rt *conn, int nconn, int depth)
+{
+    if (r->ifidx >= 0)
+        return if_up(d, r->ifidx) ? r->ifidx : -1;
+    if (depth > 4)
+        return -1;
+    const Rt *c = best(conn, nconn, r->nexthop);
+    if (c)
+        return c->ifidx;
+    /* recursive: through another static route */
+    for (int i = 0; i < d->nroutes; i++) {
+        const StaticRoute *o = &d->routes[i];
+        if (o != r && (r->nexthop & o->mask) == o->net && o->mask < 0xffffffffu) {
+            int e = static_exit(d, o, conn, nconn, depth + 1);
+            if (e >= 0)
+                return e;
+        }
+    }
+    return -1;
+}
+
+static int rib(const Device *d, Rt *out, int max)
+{
+    int n = 0;
+    for (int i = 0; i < d->nif && n + 2 <= max; i++) {
+        const Iface *f = &d->ifs[i];
+        if (!f->exists || !f->ip_set || !if_up(d, i))
+            continue;
+        out[n++] = (Rt){ f->ip & f->mask, f->mask, 0, i, 0, 'C' };
+        if (d->type == DEV_ROUTER)
+            out[n++] = (Rt){ f->ip, 0xffffffffu, 0, i, 0, 'L' };
+    }
+    int nconn = n;
+    if (d->type != DEV_ROUTER)
+        return n;
+    for (int i = 0; i < d->nroutes && n < max; i++) {
+        const StaticRoute *r = &d->routes[i];
+        int e = static_exit(d, r, out, nconn, 0);
+        if (e < 0)
+            continue;
+        /* a better distance for the same prefix wins */
+        int skip = 0;
+        for (int k = 0; k < n; k++)
+            if (out[k].net == r->net && out[k].mask == r->mask) {
+                if (out[k].ad <= r->ad && !(out[k].code == 'S' && out[k].ad == r->ad))
+                    skip = 1;
+                else if (out[k].ad > r->ad) {
+                    out[k] = out[--n];
+                    k--;
+                }
+            }
+        if (!skip)
+            out[n++] = (Rt){ r->net, r->mask, r->nexthop, r->ifidx >= 0 ? r->ifidx : -1, r->ad, 'S' };
+    }
+    return n;
+}
+
+int net_rib(const Device *d, uint32_t *net, uint32_t *mask, uint32_t *nh, int *ifidx, int *ad, char *code, int max)
+{
+    Rt t[256];
+    int n = rib(d, t, 256 < max ? 256 : max);
+    for (int i = 0; i < n; i++) {
+        net[i] = t[i].net;
+        mask[i] = t[i].mask;
+        nh[i] = t[i].nh;
+        ifidx[i] = t[i].ifidx;
+        ad[i] = t[i].ad;
+        code[i] = t[i].code;
+    }
+    return n;
+}
+
+/*
+ * Where to send a packet for dst: the exit interface and the next hop (0:
+ * dst itself is on the link). Returns 0, or -1 for no route.
+ */
+int route_lookup(Device *d, uint32_t dst, int *ifidx, uint32_t *nexthop, int *code)
+{
+    Rt t[256];
+    int n = rib(d, t, 256);
+    if (d->type != DEV_ROUTER) {
+        /* hosts and a 2960: the connected subnet, else the default gateway */
+        const Rt *c = best(t, n, dst);
+        if (c) {
+            *ifidx = c->ifidx;
+            *nexthop = 0;
+            *code = 'C';
+            return 0;
+        }
+        if (!d->default_gw)
+            return -1;
+        c = best(t, n, d->default_gw);
+        if (!c)
+            return -1;
+        *ifidx = c->ifidx;
+        *nexthop = d->default_gw;
+        *code = 'S';
+        return 0;
+    }
+    uint32_t want = dst;
+    for (int depth = 0; depth < 6; depth++) {
+        const Rt *r = best(t, n, want);
+        if (!r)
+            return -1;
+        if (depth == 0)
+            *code = r->code;
+        if (r->code != 'S') {
+            *ifidx = r->ifidx;
+            *nexthop = want == dst ? 0 : want;
+            return 0;
+        }
+        if (!r->nh) {           /* out an interface: ARP for the destination */
+            *ifidx = r->ifidx;
+            *nexthop = want == dst ? 0 : want;
+            return 0;
+        }
+        if (r->ifidx >= 0) {
+            *ifidx = r->ifidx;
+            *nexthop = r->nh;
+            return 0;
+        }
+        want = r->nh;
+        /* the next hop itself is reached by a connected route */
+        const Rt *c = NULL;
+        for (int i = 0; i < n; i++)
+            if (t[i].code == 'C' && (want & t[i].mask) == t[i].net)
+                c = &t[i];
+        if (c) {
+            *ifidx = c->ifidx;
+            *nexthop = want;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+/* --- ARP -------------------------------------------------------------------------------------------- */
+
+static Buf path;
+static int g_routers;        /* routers a packet went through */
+static int g_src_fail;
+
+static void path_add(const char *dev, const char *ifn)
+{
+    if (path.len)
+        buf_adds(&path, ">");
+    buf_printf(&path, "%s %s", dev, ifn);
+}
+
+/* the switches a frame crossed from the sender to node k, in order */
+static void path_through(Flood *f, int k)
+{
+    int chain[256], n = 0;
+    for (int x = k; x > 0 && n < 256; x = f->n[x].parent)
+        chain[n++] = x;
+    for (int i = n - 1; i >= 0; i--) {
+        Node *nd = &f->n[chain[i]];
+        if (nd->port >= 0)
+            path_add(LAB.devs[nd->dev].name, LAB.devs[nd->dev].ifs[nd->port].shortname);
+    }
+}
+
+/*
+ * Who answers an ARP for target, sent from interface i of d: the device and
+ * interface. Learns along the way. Returns 0, or -1 if nobody answers.
+ */
+static int arp_resolve(Device *d, int i, uint32_t target, int *rdev, int *rif, int *answered_by_proxy)
+{
+    Flood f;
+    flood(d, i, &f);
+    int hit = -1;
+    *answered_by_proxy = 0;
+    for (int k = 0; k < f.nn; k++) {
+        Node *n = &f.n[k];
+        if (n->endpoint < 0)
+            continue;
+        Device *e = &LAB.devs[n->dev];
+        Iface *x = &e->ifs[n->endpoint];
+        if (x->ip_set && x->ip == target && if_up(e, n->endpoint) && e != d) {
+            hit = k;
+            break;
+        }
+    }
+    if (hit < 0) {
+        /* proxy ARP: a router on the segment with a route there, out another interface */
+        for (int k = 0; k < f.nn && hit < 0; k++) {
+            Node *n = &f.n[k];
+            if (n->endpoint < 0)
+                continue;
+            Device *e = &LAB.devs[n->dev];
+            if (e->type != DEV_ROUTER || e == d || !e->ifs[n->endpoint].ip_set || !if_up(e, n->endpoint))
+                continue;
+            int ofi, code;
+            uint32_t nh;
+            Iface *x = &e->ifs[n->endpoint];
+            if ((target & x->mask) == (x->ip & x->mask))
+                continue;
+            if (route_lookup(e, target, &ofi, &nh, &code) == 0 && ofi != n->endpoint) {
+                hit = k;
+                *answered_by_proxy = 1;
+            }
+        }
+    }
+    if (hit < 0) {
+        free(f.n);
+        return -1;
+    }
+    Node *h = &f.n[hit];
+    Device *e = &LAB.devs[h->dev];
+    /* the broadcast taught every switch where d is */
+    const uint8_t *smac = d->ifs[i].mac;
+    for (int k = 0; k < f.nn; k++) {
+        Node *n = &f.n[k];
+        if (n->endpoint == -1 && n->port >= 0 && LAB.devs[n->dev].type == DEV_SWITCH)
+            mac_learn(&LAB.devs[n->dev], smac, n->vlan, n->port);
+    }
+    /* the reply, the switches on the way back */
+    const uint8_t *emac = e->ifs[h->endpoint].mac;
+    for (int x = hit; x > 0; x = f.n[x].parent) {
+        Node *n = &f.n[x];
+        if (n->endpoint == -2)
+            mac_learn(&LAB.devs[n->dev], emac, n->vlan, n->port);
+    }
+    path_through(&f, hit);
+    *rdev = h->dev;
+    *rif = h->endpoint;
+    /* both ends remember */
+    arp_learn(d, target, emac, i);
+    if (d->ifs[i].ip_set)
+        arp_learn(e, d->ifs[i].ip, smac, h->endpoint);
+    free(f.n);
+    return 0;
+}
+
+/* --- forwarding --------------------------------------------------------------------------------------- */
+
+enum { FW_DELIVERED, FW_DROPPED, FW_UNREACH, FW_TTL };
+
+static int owns(const Device *d, uint32_t ip)
+{
+    for (int i = 0; i < d->nif; i++) {
+        const Iface *f = &d->ifs[i];
+        if (f->exists && f->ip_set && f->ip == ip && if_up(d, i))
+            return 1;
+    }
+    return 0;
+}
+
+/*
+ * A packet to dst is at d (arrived on in_if, or -1 at its source). Follows
+ * it. *who: the device that answered (delivered: the destination; unreach
+ * and ttl: the router that said so), *who_ip: the address it answered from.
+ */
+static int forward(Device *d, int in_if, uint32_t dst, int ttl, int *arp_miss, Device **who, uint32_t *who_ip,
+                   int hops)
+{
+    if (owns(d, dst)) {
+        *who = d;
+        *who_ip = dst;
+        return FW_DELIVERED;
+    }
+    if (in_if >= 0) {
+        if (d->type != DEV_ROUTER)
+            return FW_DROPPED;
+        if (--ttl <= 0) {
+            *who = d;
+            *who_ip = d->ifs[in_if].ip;
+            return FW_TTL;
+        }
+    }
+    if (hops > 30)
+        return FW_DROPPED;
+    int ifidx, code;
+    uint32_t nh;
+    if (in_if >= 0)
+        g_routers++;
+    if (route_lookup(d, dst, &ifidx, &nh, &code) < 0) {
+        if (in_if < 0)
+            return FW_DROPPED;
+        *who = d;
+        *who_ip = d->ifs[in_if].ip;
+        return FW_UNREACH;
+    }
+    uint32_t target = nh ? nh : dst;
+    int first = d->type != DEV_PC && !arp_has(d, target);
+    int rd, ri, proxy;
+    path_add(d->name, d->ifs[ifidx].shortname);
+    if (arp_resolve(d, ifidx, target, &rd, &ri, &proxy) < 0) {
+        if (in_if < 0)
+            g_src_fail = 1;
+        return FW_DROPPED;
+    }
+    if (first) {
+        /* IOS drops the packet that had to wait for ARP */
+        if (arp_miss)
+            *arp_miss = 1;
+        return FW_DROPPED;
+    }
+    Device *e = &LAB.devs[rd];
+    return forward(e, ri, dst, ttl, arp_miss, who, who_ip, hops + 1);
+}
+
+/* the address d sends from, toward dst */
+static uint32_t source_for(Device *d, uint32_t dst)
+{
+    int ifidx, code;
+    uint32_t nh;
+    if (route_lookup(d, dst, &ifidx, &nh, &code) < 0)
+        return 0;
+    return d->ifs[ifidx].ip;
+}
+
+void net_ping(Device *src, uint32_t dst, uint32_t src_ip, PingResult *r)
+{
+    memset(r, 0, sizeof *r);
+    buf_free(&path);
+    if (!src_ip)
+        src_ip = source_for(src, dst);
+    Device *who;
+    uint32_t who_ip;
+    int miss = 0;
+    if (owns(src, dst)) {
+        r->ok = 1;
+        return;
+    }
+    if (!src_ip)
+        return;
+    g_src_fail = 0;
+    int st = forward(src, -1, dst, 255, &miss, &who, &who_ip, 0);
+    r->src_arp_fail = g_src_fail;
+    r->arp_miss = miss;
+    snprintf(r->path, sizeof r->path, "%s", path.s ? path.s : "");
+    free(LAB.last_path);
+    LAB.last_path = xstrdup(r->path);
+    if (st == FW_DELIVERED) {
+        /* the echo reply finds its own way back */
+        Device *back;
+        uint32_t bip;
+        buf_free(&path);
+        g_routers = 0;
+        int rst = forward(who, -1, src_ip, 255, NULL, &back, &bip, 0);
+        r->ok = rst == FW_DELIVERED && back == src;
+        r->hops = 1;
+        r->ttl = (who->type == DEV_PC ? 128 : 255) - g_routers;
+    } else if (st == FW_UNREACH) {
+        Device *back;
+        uint32_t bip;
+        buf_free(&path);
+        int rst = forward(who, -1, src_ip, 255, NULL, &back, &bip, 0);
+        r->unreachable = rst == FW_DELIVERED && back == src;
+        r->hop_ip[0] = who_ip;
+        r->from = who_ip;
+    }
+    buf_free(&path);
+}
+
+void net_trace(Device *src, uint32_t dst, PingResult *r)
+{
+    memset(r, 0, sizeof *r);
+    uint32_t src_ip = source_for(src, dst);
+    if (!src_ip)
+        return;
+    for (int ttl = 1; ttl <= 30; ttl++) {
+        int reached = 0, unreach = 0;
+        r->hops = ttl;
+        for (int probe = 0; probe < 3; probe++) {
+            buf_free(&path);
+            Device *who;
+            uint32_t who_ip;
+            int st = forward(src, -1, dst, ttl, NULL, &who, &who_ip, 0);
+            if (st == FW_DROPPED)
+                continue;
+            Device *back;
+            uint32_t bip;
+            buf_free(&path);
+            int rst = forward(who, -1, src_ip, 255, NULL, &back, &bip, 0);
+            if (rst != FW_DELIVERED || back != src)
+                continue;
+            r->probes[ttl - 1] |= (unsigned char)(1 << probe);
+            r->hop_ip[ttl - 1] = who_ip;
+            reached |= st == FW_DELIVERED;
+            unreach |= st == FW_UNREACH;
+        }
+        if (reached) {
+            r->ok = 1;
+            break;
+        }
+        if (unreach) {
+            r->unreachable = 1;
+            break;
+        }
+    }
+    buf_free(&path);
+}
+
+/* --- CDP --------------------------------------------------------------------------------------------- */
+
+int cdp_neighbor(const Device *d, int i, const Device **nd, int *nif)
+{
+    const Iface *f = &d->ifs[i];
+    if (!d->cdp || f->kind != IF_PHYS || !if_up(d, i) || f->peer_dev < 0)
+        return 0;
+    const Device *p = &LAB.devs[f->peer_dev];
+    if (p->type == DEV_PC || !p->cdp)
+        return 0;
+    *nd = p;
+    *nif = f->peer_if;
+    return 1;
+}
+
+/* --- what changed: the log messages IOS prints --------------------------------------------------------- */
+
+enum { S_EXISTS = 1, S_LINK = 2, S_PROTO = 4, S_SHUT = 8, S_NATIVE_MM = 16 };
+
+static unsigned char state_of(const Device *d, int i)
+{
+    const Iface *f = &d->ifs[i];
+    unsigned char st = 0;
+    if (!f->exists)
+        return 0;
+    st |= S_EXISTS;
+    if (if_link_up(d, i))
+        st |= S_LINK;
+    if (if_up(d, i))
+        st |= S_PROTO;
+    if (f->shutdown)
+        st |= S_SHUT;
+    if (d->type == DEV_SWITCH && f->kind == IF_PHYS && f->peer_dev >= 0 && (st & S_PROTO) &&
+        sw_oper_mode(d, i) == SW_TRUNK) {
+        const Device *p = &LAB.devs[f->peer_dev];
+        if (p->type == DEV_SWITCH && sw_oper_mode(p, f->peer_if) == SW_TRUNK &&
+            p->ifs[f->peer_if].native_vlan != f->native_vlan)
+            st |= S_NATIVE_MM;
+    }
+    return st;
+}
+
+void if_snapshot(unsigned char *st)
+{
+    for (int d = 0; d < LAB.ndev; d++)
+        for (int i = 0; i < MAX_IF; i++)
+            st[d * MAX_IF + i] = i < LAB.devs[d].nif ? state_of(&LAB.devs[d], i) : 0;
+}
+
+void if_report(const unsigned char *before)
+{
+    if (net_quiet)
+        return;
+    for (int di = 0; di < LAB.ndev; di++) {
+        Device *d = &LAB.devs[di];
+        if (d->type == DEV_PC)
+            continue;
+        for (int i = 0; i < d->nif; i++) {
+            Iface *f = &d->ifs[i];
+            unsigned char a = before[di * MAX_IF + i], b = state_of(d, i);
+            if (a == b || f->kind == IF_SUB)
+                continue;
+            const char *n = f->name;
+            int linkchg = (a & S_LINK) != (b & S_LINK) || ((a & S_SHUT) != (b & S_SHUT));
+            if (!(a & S_EXISTS) && (b & S_EXISTS)) {
+                /* created: a loopback, a VLAN interface */
+                if (b & S_LINK)
+                    dev_log_later(d, 300, "%%LINK-3-UPDOWN: Interface %s, changed state to up", n);
+                if (b & S_PROTO)
+                    dev_log_later(d, 1300, "%%LINEPROTO-5-UPDOWN: Line protocol on Interface %s, changed state to up", n);
+                continue;
+            }
+            if (!(b & S_EXISTS))
+                continue;
+            if (linkchg) {
+                if ((b & S_SHUT) && !(a & S_SHUT))
+                    dev_log_later(d, 300, "%%LINK-5-CHANGED: Interface %s, changed state to administratively down", n);
+                else if (b & S_LINK)
+                    dev_log_later(d, 800, "%%LINK-3-UPDOWN: Interface %s, changed state to up", n);
+                else if (!(a & S_SHUT) || d->type == DEV_ROUTER)
+                    dev_log_later(d, 800, "%%LINK-3-UPDOWN: Interface %s, changed state to down", n);
+            }
+            if ((a & S_PROTO) != (b & S_PROTO))
+                dev_log_later(d, (b & S_SHUT) ? 1300 : 1800,
+                              "%%LINEPROTO-5-UPDOWN: Line protocol on Interface %s, changed state to %s", n,
+                              (b & S_PROTO) ? "up" : "down");
+            if ((b & S_NATIVE_MM) && !(a & S_NATIVE_MM)) {
+                Device *p = &LAB.devs[f->peer_dev];
+                Iface *q = &p->ifs[f->peer_if];
+                dev_log_later(d, 2500,
+                              "%%CDP-4-NATIVE_VLAN_MISMATCH: Native VLAN mismatch discovered on %s (%d), with %s %s (%d).",
+                              n, f->native_vlan, p->hostname, q->name, q->native_vlan);
+            }
+        }
+    }
+}
+

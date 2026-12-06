@@ -1,0 +1,73 @@
+/* The IOS command line: the grammar, the matcher, and the commands. */
+#ifndef CLI_H
+#define CLI_H
+
+#include "netsim.h"
+
+/*
+ * A command is a pattern of tokens:
+ *   keyword        matched by any unique abbreviation (case ignored)
+ *   A.B.C.D        an IPv4 address (or mask)
+ *   <lo-hi>        a number in a range
+ *   WORD           any one word
+ *   LINE           the rest of the line (at least one word)
+ *   IF             an interface: a type (abbreviated) and its number,
+ *                  joined or apart (gi0/0, gi 0/0, GigabitEthernet0/0)
+ *   IFNEW          the same, also one that does not exist yet (interface)
+ * Its help has one entry per token, split by |.
+ */
+typedef struct Cmd Cmd;
+typedef int (*CmdFn)(Session *s, char **v, int nv, int neg);
+
+struct Cmd {
+    unsigned modes;         /* 1 << M_* */
+    unsigned devs;          /* 1 << DEV_*: 0 for both routers and switches */
+    const char *syn;
+    const char *help;
+    CmdFn fn;
+    unsigned flags;
+};
+
+#define F_NO        1u      /* has a no form */
+#define F_HIDDEN    2u      /* matched, but not listed by ? */
+#define F_ONLY_NO   4u      /* only in the no form */
+
+#define MODE(m) (1u << (m))
+#define EXEC (MODE(M_USER) | MODE(M_PRIV))
+#define PRIV MODE(M_PRIV)
+#define CONF MODE(M_CONFIG)
+#define IFM (MODE(M_IF) | MODE(M_SUBIF) | MODE(M_RANGE))
+#define RTR (1u << DEV_ROUTER)
+#define SWI (1u << DEV_SWITCH)
+
+extern const Cmd CMDS[];
+extern const int NCMDS;
+
+/* cli.c helpers the commands use */
+void out(Session *s, const char *text);                 /* output (paged on consoles) */
+void outf(Session *s, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+void changed(Session *s);                               /* the config changed */
+int parse_vlan_list(const char *s, unsigned char *set, int value);
+void type7_encode(const char *plain, char *out, size_t n);
+int type7_decode(const char *enc, char *out, size_t n);
+void secret_encode(const char *plain, char *out, size_t n);
+int secret_decode(const char *enc, char *out, size_t n);
+const char *mode_header(int mode);
+void go_config_mode(Session *s);
+void ask(Session *s, int what, const char *prompt);     /* ask for a line */
+void caret_word(Session *s, int n);
+const char *line_from_word(int n);
+void cli_exec(Session *s, const char *line, int base);
+void cli_answer(Session *s, const char *answer);
+
+enum { ASK_NONE, ASK_PASSWORD_ENABLE, ASK_PASSWORD_LOGIN, ASK_CONFIRM_RELOAD,
+       ASK_SAVE_RELOAD, ASK_COPY_DEST, ASK_CONFIRM_ERASE, ASK_BANNER, ASK_DELETE_NAME,
+       ASK_DELETE_CONFIRM, ASK_COPY_SRCDEST, ASK_SETUP };
+void cli_setup_answer(Session *s, const char *a);
+const char *sock_path(void);
+int server_run(int foreground);
+
+/* cmds.c */
+void do_reload(Device *d);
+void sess_reload_notice(Device *d);
+#endif

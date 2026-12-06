@@ -1,0 +1,1782 @@
+/*
+ * The commands: the table the parser works from, and what each one does.
+ * Messages are IOS's own, word for word, where IOS has one.
+ */
+#define _POSIX_C_SOURCE 200809L
+#include "cli.h"
+
+#include <ctype.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <time.h>
+
+/* show.c */
+int sh_run(Session *, char **, int, int);
+int sh_run_if(Session *, char **, int, int);
+int sh_start(Session *, char **, int, int);
+int sh_ip_int_brief(Session *, char **, int, int);
+int sh_ip_route(Session *, char **, int, int);
+int sh_interfaces(Session *, char **, int, int);
+int sh_int_trunk(Session *, char **, int, int);
+int sh_int_status(Session *, char **, int, int);
+int sh_int_switchport(Session *, char **, int, int);
+int sh_int_desc(Session *, char **, int, int);
+int sh_vlan(Session *, char **, int, int);
+int sh_mac(Session *, char **, int, int);
+int sh_arp(Session *, char **, int, int);
+int sh_version(Session *, char **, int, int);
+int sh_history(Session *, char **, int, int);
+int sh_cdp(Session *, char **, int, int);
+int sh_clock(Session *, char **, int, int);
+int sh_flash(Session *, char **, int, int);
+
+/* --- passwords: type 7 and a type 5 look-alike --------------------------------------- */
+
+static const char XLAT[] = "dsfd;kfoA,.iyewrkldJKDHSUBsgvca69834ncxv9873254k;fg87";
+
+void type7_encode(const char *plain, char *o, size_t n)
+{
+    unsigned seed = 0;
+    for (const char *p = plain; *p; p++)
+        seed = seed * 31 + (unsigned char)*p;
+    seed %= 16;
+    size_t w = (size_t)snprintf(o, n, "%02u", seed);
+    for (size_t i = 0; plain[i] && w + 3 <= n; i++)
+        w += (size_t)snprintf(o + w, n - w, "%02X",
+                              (unsigned char)plain[i] ^ (unsigned char)XLAT[(seed + i) % 53]);
+}
+
+int type7_decode(const char *enc, char *o, size_t n)
+{
+    size_t l = strlen(enc);
+    if (l < 2 || l % 2 || !isdigit((unsigned char)enc[0]) || !isdigit((unsigned char)enc[1]))
+        return -1;
+    unsigned seed = (unsigned)((enc[0] - '0') * 10 + (enc[1] - '0'));
+    if (seed > 15)
+        return -1;
+    size_t w = 0;
+    for (size_t i = 2; i < l && w + 1 < n; i += 2) {
+        unsigned v;
+        if (sscanf(enc + i, "%2x", &v) != 1)
+            return -1;
+        o[w] = (char)(v ^ (unsigned char)XLAT[(seed + (i - 2) / 2) % 53]);
+        w++;
+    }
+    o[w] = '\0';
+    return 0;
+}
+
+static const char B64[] = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+static void secret_with_salt(const char *salt, const char *plain, char *o, size_t n)
+{
+    /* not MD5-crypt: the same shape, and the same secret gives the same string */
+    uint64_t h = 1469598103934665603ull;
+    for (int r = 0; r < 1000; r++) {
+        for (const char *p = salt; *p; p++)
+            h = (h ^ (unsigned char)*p) * 1099511628211ull;
+        for (const char *p = plain; *p; p++)
+            h = (h ^ (unsigned char)*p) * 1099511628211ull;
+    }
+    char hash[23];
+    uint64_t g = h;
+    for (int i = 0; i < 22; i++) {
+        if (i == 11)
+            g = h * 0x9e3779b97f4a7c15ull;
+        hash[i] = B64[g % 64];
+        g /= 64;
+    }
+    hash[22] = '\0';
+    snprintf(o, n, "$1$%s$%s", salt, hash);
+}
+
+void secret_encode(const char *plain, char *o, size_t n)
+{
+    char salt[5];
+    for (int i = 0; i < 4; i++)
+        salt[i] = B64[rand() % 64];
+    salt[4] = '\0';
+    secret_with_salt(salt, plain, o, n);
+}
+
+static int secret_match(const char *stored, const char *plain)
+{
+    if (strncmp(stored, "$1$", 3))
+        return 0;
+    const char *d = strchr(stored + 3, '$');
+    if (!d)
+        return 0;
+    char salt[16];
+    snprintf(salt, sizeof salt, "%.*s", (int)(d - stored - 3), stored + 3);
+    char t[64];
+    secret_with_salt(salt, plain, t, sizeof t);
+    return !strcmp(t, stored);
+}
+
+int secret_decode(const char *enc, char *o, size_t n)
+{
+    (void)enc;
+    (void)o;
+    (void)n;
+    return -1;
+}
+
+/* --- VLAN lists: 1-10,20 ----------------------------------------------------------------- */
+
+int parse_vlan_list(const char *s, unsigned char *set, int value)
+{
+    const char *p = s;
+    while (*p) {
+        char *end;
+        long a = strtol(p, &end, 10), b = a;
+        if (end == p || a < 1 || a > MAX_VLAN)
+            return -1;
+        p = end;
+        if (*p == '-') {
+            b = strtol(p + 1, &end, 10);
+            if (end == p + 1 || b < a || b > MAX_VLAN)
+                return -1;
+            p = end;
+        }
+        if (set)
+            for (long v = a; v <= b; v++)
+                set[v] = (unsigned char)value;
+        if (*p == ',')
+            p++;
+        else if (*p)
+            return -1;
+    }
+    return 0;
+}
+
+/* --- helpers ------------------------------------------------------------------------------- */
+
+static Device *D(Session *s)
+{
+    return s->dev;
+}
+
+static Iface *cur(Session *s)
+{
+    return &s->dev->ifs[s->cur_if];
+}
+
+/* the interfaces a command in an interface mode applies to */
+static int targets(Session *s, int *list)
+{
+    if (s->mode == M_RANGE) {
+        memcpy(list, s->range_if, (size_t)s->nrange * sizeof *list);
+        return s->nrange;
+    }
+    list[0] = s->cur_if;
+    return 1;
+}
+
+static int if_create(Device *d, const char *name)
+{
+    int i = if_find(d, name);
+    if (i >= 0)
+        return i;
+    int kind = !strncmp(name, "Vlan", 4) ? IF_SVI : !strncmp(name, "Loopback", 8) ? IF_LOOP : IF_SUB;
+    int parent = -1;
+    if (kind == IF_SUB) {
+        char base[64];
+        snprintf(base, sizeof base, "%.*s", (int)(strchr(name, '.') - name), name);
+        parent = if_find(d, base);
+    }
+    for (int k = 0; k < d->nif; k++) {
+        Iface *f = &d->ifs[k];
+        if (!f->exists && !strcasecmp(f->name, name)) {
+            f->exists = 1;
+            f->shutdown = 0;
+            f->ip = f->mask = 0;
+            f->ip_set = 0;
+            f->encap_vlan = f->encap_native = 0;
+            free(f->description);
+            f->description = NULL;
+            return k;
+        }
+    }
+    i = if_add(d, name, kind, parent);
+    if (i >= 0)
+        d->ifs[i].shutdown = 0;
+    return i;
+}
+
+static int ip_owner(Device *d, uint32_t ip)
+{
+    for (int i = 0; i < d->nif; i++)
+        if (d->ifs[i].exists && d->ifs[i].ip_set && d->ifs[i].ip == ip)
+            return i;
+    return -1;
+}
+
+static void log_config_i(Session *s)
+{
+    if (s->script != 2)
+        dev_log_later(s->dev, 400, "%%SYS-5-CONFIG_I: Configured from console by console");
+}
+
+/* --- exec ------------------------------------------------------------------------------------ */
+
+static int c_enable(Session *s, char **v, int n, int neg)
+{
+    (void)v, (void)n, (void)neg;
+    if (s->mode != M_USER)
+        return 0;
+    Device *d = D(s);
+    if (!s->script && (d->enable_secret || d->enable_password)) {
+        s->pw_tries = 0;
+        ask(s, ASK_PASSWORD_ENABLE, "Password: ");
+        return 0;
+    }
+    s->mode = M_PRIV;
+    return 0;
+}
+
+static int c_disable(Session *s, char **v, int n, int neg)
+{
+    (void)v, (void)n, (void)neg;
+    s->mode = M_USER;
+    return 0;
+}
+
+static void logout(Session *s)
+{
+    if (s->script) {
+        s->closing = 1;
+        return;
+    }
+    s->mode = M_USER;
+    s->logged_in = 0;
+    s->waiting_return = 1;
+    outf(s, "\n%s con0 is now available\n\n\n\n\n\nPress RETURN to get started.\n", s->dev->hostname);
+}
+
+static int c_exit_exec(Session *s, char **v, int n, int neg)
+{
+    (void)v, (void)n, (void)neg;
+    logout(s);
+    return 0;
+}
+
+static int c_exit(Session *s, char **v, int n, int neg)
+{
+    (void)v, (void)n, (void)neg;
+    if (s->mode == M_CONFIG) {
+        s->mode = M_PRIV;
+        log_config_i(s);
+    } else {
+        s->mode = M_CONFIG;
+    }
+    return 0;
+}
+
+static int c_end(Session *s, char **v, int n, int neg)
+{
+    (void)v, (void)n, (void)neg;
+    s->mode = M_PRIV;
+    log_config_i(s);
+    return 0;
+}
+
+static int c_conf_t(Session *s, char **v, int n, int neg)
+{
+    (void)v, (void)n, (void)neg;
+    out(s, "Enter configuration commands, one per line.  End with CNTL/Z.\n");
+    s->mode = M_CONFIG;
+    return 0;
+}
+
+static int c_conf(Session *s, char **v, int n, int neg)
+{
+    (void)v, (void)n, (void)neg;
+    ask(s, ASK_COPY_SRCDEST, "Configuring from terminal, memory, or network [terminal]? ");
+    return 0;
+}
+
+static int c_term_len(Session *s, char **v, int n, int neg)
+{
+    (void)n, (void)neg;
+    s->term_length = atoi(v[2]);
+    return 0;
+}
+
+static void save_config(Session *s)
+{
+    Device *d = D(s);
+    out(s, "Building configuration...\n");
+    free(d->startup);
+    d->startup = config_text(d);
+    d->config_changed = 0;
+    out(s, "[OK]\n");
+    lab_changed();
+}
+
+static int c_copy_rs(Session *s, char **v, int n, int neg)
+{
+    (void)v, (void)n, (void)neg;
+    ask(s, ASK_COPY_DEST, "Destination filename [startup-config]? ");
+    return 0;
+}
+
+static int c_copy_sr(Session *s, char **v, int n, int neg)
+{
+    (void)v, (void)n, (void)neg;
+    Device *d = D(s);
+    if (!d->startup) {
+        out(s, "%Error opening nvram:/startup-config (No such file or directory)\n");
+        return 0;
+    }
+    if (!s->script)
+        out(s, "Destination filename [running-config]? \n");
+    cli_apply_config(d, d->startup);
+    outf(s, "%zu bytes copied in 0.%03d secs\n", strlen(d->startup), 100 + rand() % 800);
+    changed(s);
+    return 0;
+}
+
+static int c_write(Session *s, char **v, int n, int neg)
+{
+    (void)v, (void)n, (void)neg;
+    save_config(s);
+    return 0;
+}
+
+static int c_write_term(Session *s, char **v, int n, int neg)
+{
+    return sh_run(s, v, n, neg);
+}
+
+static int c_erase(Session *s, char **v, int n, int neg)
+{
+    (void)v, (void)n, (void)neg;
+    ask(s, ASK_CONFIRM_ERASE,
+        "Erasing the nvram filesystem will remove all configuration files! Continue? [confirm]");
+    return 0;
+}
+
+static int c_reload(Session *s, char **v, int n, int neg)
+{
+    (void)v, (void)n, (void)neg;
+    if (D(s)->config_changed && !s->script) {
+        ask(s, ASK_SAVE_RELOAD, "\nSystem configuration has been modified. Save? [yes/no]: ");
+        return 0;
+    }
+    ask(s, ASK_CONFIRM_RELOAD, "Proceed with reload? [confirm]");
+    return 0;
+}
+
+static int c_delete(Session *s, char **v, int n, int neg)
+{
+    (void)n, (void)neg;
+    const char *f = v[1];
+    if (!strncmp(f, "flash:", 6))
+        f += 6;
+    if (*f == '/')
+        f++;
+    snprintf(s->ask_cmd, sizeof s->ask_cmd, "%s", f);
+    char q[200];
+    snprintf(q, sizeof q, "Delete filename [%s]? ", f);
+    ask(s, ASK_DELETE_NAME, q);
+    return 0;
+}
+
+static int c_clear_arp(Session *s, char **v, int n, int neg)
+{
+    (void)v, (void)n, (void)neg;
+    D(s)->narp = 0;
+    return 0;
+}
+
+static int c_clear_mac(Session *s, char **v, int n, int neg)
+{
+    (void)v, (void)n, (void)neg;
+    D(s)->nmacs = 0;
+    return 0;
+}
+
+/* --- ping and traceroute ----------------------------------------------------------------- */
+
+static int ping_common(Session *s, const char *dst, uint32_t src, int repeat)
+{
+    uint32_t ip;
+    if (ip_parse(dst, &ip) < 0) {
+        out(s, "% Unrecognized host or address, or protocol not running.\n\n");
+        return 0;
+    }
+    char ipb[16], sb[16];
+    ip_str(ip, ipb);
+    out(s, "Type escape sequence to abort.\n");
+    outf(s, "Sending %d, 100-byte ICMP Echos to %s, timeout is 2 seconds:\n", repeat, ipb);
+    if (src) {
+        ip_str(src, sb);
+        outf(s, "Packet sent with a source address of %s \n", sb);
+    }
+    int ok = 0, u = 0;
+    Buf marks = {0};
+    for (int i = 0; i < repeat; i++) {
+        PingResult r;
+        net_ping(D(s), ip, src, &r);
+        if (r.ok) {
+            buf_adds(&marks, r.arp_miss ? "." : "!");
+            ok += !r.arp_miss;
+        } else if (r.unreachable) {
+            buf_adds(&marks, u++ % 2 ? "." : "U");
+        } else
+            buf_adds(&marks, ".");
+        if ((i + 1) % 70 == 0)
+            buf_adds(&marks, "\n");
+    }
+    outf(s, "%s\n", marks.s);
+    buf_free(&marks);
+    if (ok)
+        outf(s, "Success rate is %d percent (%d/%d), round-trip min/avg/max = 1/1/%d ms\n", ok * 100 / repeat,
+             ok, repeat, 1 + rand() % 4);
+    else
+        outf(s, "Success rate is 0 percent (0/%d)\n", repeat);
+    return 0;
+}
+
+static int c_ping(Session *s, char **v, int n, int neg)
+{
+    (void)n, (void)neg;
+    return ping_common(s, v[1], 0, 5);
+}
+
+static int c_ping_src(Session *s, char **v, int n, int neg)
+{
+    (void)n, (void)neg;
+    uint32_t src = 0;
+    if (ip_parse(v[3], &src) < 0) {
+        int i = if_find(D(s), v[3]);
+        if (i < 0 || !D(s)->ifs[i].ip_set) {
+            outf(s, "%% Invalid source interface - IP not enabled or interface is down\n");
+            return 0;
+        }
+        src = D(s)->ifs[i].ip;
+    } else if (ip_owner(D(s), src) < 0) {
+        outf(s, "%% Invalid source address- IP address not on any of our up interfaces\n");
+        return 0;
+    }
+    return ping_common(s, v[1], src, 5);
+}
+
+static int c_ping_rep(Session *s, char **v, int n, int neg)
+{
+    (void)n, (void)neg;
+    return ping_common(s, v[1], 0, atoi(v[3]));
+}
+
+static int c_trace(Session *s, char **v, int n, int neg)
+{
+    (void)n, (void)neg;
+    uint32_t ip;
+    if (ip_parse(v[1], &ip) < 0) {
+        out(s, "% Unrecognized host or address, or protocol not running.\n\n");
+        return 0;
+    }
+    char ipb[16];
+    ip_str(ip, ipb);
+    out(s, "Type escape sequence to abort.\n");
+    outf(s, "Tracing the route to %s\n", ipb);
+    out(s, "VRF info: (vrf in name/id, vrf out name/id)\n");
+    PingResult r;
+    net_trace(D(s), ip, &r);
+    for (int h = 0; h < 30; h++) {
+        Buf b = {0};
+        buf_printf(&b, "%3d", h + 1);
+        int shown = 0, last = h == r.hops - 1;
+        for (int p = 0; p < 3; p++) {
+            int ok = h < r.hops && (r.probes[h] >> p & 1);
+            if (!ok) {
+                buf_adds(&b, shown ? " *" : "  *");
+                continue;
+            }
+            if (!shown) {
+                char hb[16];
+                ip_str(r.hop_ip[h], hb);
+                buf_printf(&b, p ? " \n    %s" : " %s", hb);
+                shown = 1;
+            }
+            if (last && r.unreachable)
+                buf_adds(&b, " !H");
+            else
+                buf_printf(&b, " %d msec", rand() % 2 ? 1 : 0);
+        }
+        outf(s, "%s \n", b.s);
+        buf_free(&b);
+        if (last && (r.ok || r.unreachable))
+            break;
+    }
+    return 0;
+}
+
+/* --- global configuration ------------------------------------------------------------------------------- */
+
+static int c_hostname(Session *s, char **v, int n, int neg)
+{
+    (void)n, (void)neg;
+    const char *h = v[1];
+    int bad = !isalpha((unsigned char)h[0]) || strlen(h) > 63;
+    for (const char *p = h; *p; p++)
+        if (!isalnum((unsigned char)*p) && *p != '-' && *p != '_')
+            bad = 1;
+    if (bad) {
+        out(s, "% Hostname contains one or more illegal characters.\n");
+        return 0;
+    }
+    snprintf(D(s)->hostname, sizeof D(s)->hostname, "%s", h);
+    changed(s);
+    return 0;
+}
+
+static int c_no_hostname(Session *s, char **v, int n, int neg)
+{
+    (void)v, (void)n, (void)neg;
+    snprintf(D(s)->hostname, sizeof D(s)->hostname, "%s", D(s)->type == DEV_ROUTER ? "Router" : "Switch");
+    changed(s);
+    return 0;
+}
+
+static int c_interface(Session *s, char **v, int n, int neg)
+{
+    (void)n;
+    Device *d = D(s);
+    const char *name = v[1];
+    if (!*name) {
+        out(s, "% Incomplete command.\n\n");
+        return 0;
+    }
+    if (neg) {
+        int i = if_find(d, name);
+        if (i < 0 || d->ifs[i].kind == IF_PHYS || !strcmp(name, "Vlan1")) {
+            out(s, "% Physical interfaces cannot be removed.\n");
+            return 0;
+        }
+        d->ifs[i].exists = 0;
+        changed(s);
+        return 0;
+    }
+    int i = if_create(d, name);
+    if (i < 0) {
+        out(s, "% Invalid interface\n");
+        return 0;
+    }
+    s->cur_if = i;
+    s->mode = d->ifs[i].kind == IF_SUB ? M_SUBIF : M_IF;
+    changed(s);
+    return 0;
+}
+
+/* fa0/1 - 12 , gi0/1 - 2 */
+static int c_if_range(Session *s, char **v, int n, int neg)
+{
+    (void)n, (void)neg;
+    Device *d = D(s);
+    char spec[256];
+    int w = 0;
+    for (const char *p = v[2]; *p && w < 255; p++)
+        if (*p != ' ')
+            spec[w++] = *p;
+    spec[w] = '\0';
+    int list[MAX_IF], nl = 0;
+    char *save;
+    for (char *part = strtok_r(spec, ",", &save); part; part = strtok_r(NULL, ",", &save)) {
+        char *dash = strrchr(part, '-');
+        char *slash = strrchr(part, '/');
+        int last = -1;
+        if (dash && slash && dash > slash) {
+            *dash = '\0';
+            last = atoi(dash + 1);
+        }
+        /* the type, as abbreviated */
+        size_t a = 0;
+        while (part[a] && isalpha((unsigned char)part[a]))
+            a++;
+        const char *types[] = { "GigabitEthernet", "FastEthernet", "Vlan" };
+        int t = -1;
+        for (int k = 0; k < 3; k++)
+            if (a && !strncasecmp(part, types[k], a))
+                t = t < 0 ? k : 9;
+        if (t < 0 || t == 9 || !slash) {
+            caret_word(s, 2);
+            return 0;
+        }
+        int first = atoi(slash + 1);
+        if (last < 0)
+            last = first;
+        if (last < first) {
+            caret_word(s, 2);
+            return 0;
+        }
+        for (int p = first; p <= last; p++) {
+            char name[64];
+            snprintf(name, sizeof name, "%s%.*s%d", types[t], (int)(slash - part - a + 1), part + a, p);
+            int i = if_find(d, name);
+            if (i < 0) {
+                caret_word(s, 2);
+                return 0;
+            }
+            if (nl < MAX_IF)
+                list[nl++] = i;
+        }
+    }
+    if (!nl) {
+        out(s, "% Incomplete command.\n\n");
+        return 0;
+    }
+    memcpy(s->range_if, list, (size_t)nl * sizeof *list);
+    s->nrange = nl;
+    s->mode = M_RANGE;
+    return 0;
+}
+
+static int c_vlan(Session *s, char **v, int n, int neg)
+{
+    (void)n;
+    Device *d = D(s);
+    int id = atoi(v[1]);
+    if (neg) {
+        if (id == 1 || (id >= 1002 && id <= 1005)) {
+            outf(s, "Default VLAN %d may not be deleted.\n", id);
+            return 0;
+        }
+        if (d->vlan_name[id]) {
+            free(d->vlan_name[id]);
+            d->vlan_name[id] = NULL;
+            changed(s);
+        }
+        return 0;
+    }
+    if (id >= 1006) {
+        /* extended range: a 2960 in VTP server mode refuses */
+        outf(s, "Extended VLANs not allowed in VTP SERVER mode\n");
+        outf(s, "Failed to commit extended VLAN(s) changes.\n");
+        return 0;
+    }
+    if (!d->vlan_name[id])
+        vlan_create(d, id);
+    s->cur_vlan = id;
+    s->mode = M_VLAN;
+    changed(s);
+    return 0;
+}
+
+static int c_vlan_name(Session *s, char **v, int n, int neg)
+{
+    (void)n;
+    Device *d = D(s);
+    int id = s->cur_vlan;
+    if (id == 1 || (id >= 1002 && id <= 1005)) {
+        outf(s, "Default VLAN %d may not have its name changed.\n", id);
+        return 0;
+    }
+    free(d->vlan_name[id]);
+    if (neg) {
+        char nm[16];
+        snprintf(nm, sizeof nm, "VLAN%04d", id);
+        d->vlan_name[id] = xstrdup(nm);
+    } else
+        d->vlan_name[id] = xstrndup(v[1], 32);
+    changed(s);
+    return 0;
+}
+
+static int route_parse(Session *s, char **v, uint32_t *net, uint32_t *mask)
+{
+    if (ip_parse(v[2], net) < 0 || ip_parse(v[3], mask) < 0)
+        return -1;
+    if (!mask_valid(*mask) || (*net & ~*mask)) {
+        out(s, "%Inconsistent address and mask\n");
+        return -1;
+    }
+    return 0;
+}
+
+static int add_route(Session *s, uint32_t net, uint32_t mask, uint32_t nh, int ifidx, int ad, int neg)
+{
+    Device *d = D(s);
+    if (nh && ip_owner(d, nh) >= 0) {
+        out(s, "%Invalid next hop address (it's this router)\n");
+        return 0;
+    }
+    for (int i = 0; i < d->nroutes; i++) {
+        StaticRoute *r = &d->routes[i];
+        if (r->net == net && r->mask == mask && (neg ? (!nh || r->nexthop == nh) && (ifidx < 0 || r->ifidx == ifidx)
+                                                     : r->nexthop == nh && r->ifidx == ifidx)) {
+            if (neg) {
+                memmove(r, r + 1, (size_t)(d->nroutes - i - 1) * sizeof *r);
+                d->nroutes--;
+                i--;
+                changed(s);
+                continue;
+            }
+            r->ad = ad;
+            changed(s);
+            return 0;
+        }
+    }
+    if (neg) {
+        return 0;
+    }
+    d->routes = xrealloc(d->routes, (size_t)(d->nroutes + 1) * sizeof *d->routes);
+    d->routes[d->nroutes++] = (StaticRoute){ net, mask, nh, ifidx, ad, 0 };
+    changed(s);
+    return 0;
+}
+
+static int c_route_nh(Session *s, char **v, int n, int neg)
+{
+    uint32_t net, mask, nh;
+    if (route_parse(s, v, &net, &mask) < 0)
+        return 0;
+    ip_parse(v[4], &nh);
+    return add_route(s, net, mask, nh, -1, n > 5 ? atoi(v[5]) : 1, neg);
+}
+
+static int c_route_if(Session *s, char **v, int n, int neg)
+{
+    uint32_t net, mask, nh = 0;
+    if (route_parse(s, v, &net, &mask) < 0)
+        return 0;
+    int i = if_find(D(s), v[4]);
+    if (n > 5)
+        ip_parse(v[5], &nh);
+    return add_route(s, net, mask, nh, i, 1, neg);
+}
+
+static int c_route_no(Session *s, char **v, int n, int neg)
+{
+    (void)n, (void)neg;
+    uint32_t net, mask;
+    if (route_parse(s, v, &net, &mask) < 0)
+        return 0;
+    Device *d = D(s);
+    int before = d->nroutes;
+    add_route(s, net, mask, 0, -1, 1, 1);
+    if (d->nroutes == before)
+        out(s, "%No matching route to delete\n");
+    return 0;
+}
+
+static int c_default_gw(Session *s, char **v, int n, int neg)
+{
+    (void)n;
+    if (neg)
+        D(s)->default_gw = 0;
+    else
+        ip_parse(v[2], &D(s)->default_gw);
+    changed(s);
+    return 0;
+}
+
+static int c_domain_lookup(Session *s, char **v, int n, int neg)
+{
+    (void)v, (void)n;
+    D(s)->domain_lookup = !neg;
+    changed(s);
+    return 0;
+}
+
+static int c_domain_name(Session *s, char **v, int n, int neg)
+{
+    free(D(s)->domain_name);
+    D(s)->domain_name = neg ? NULL : xstrdup(v[n - 1]);
+    changed(s);
+    return 0;
+}
+
+static int c_enable_secret(Session *s, char **v, int n, int neg)
+{
+    Device *d = D(s);
+    free(d->enable_secret);
+    d->enable_secret = NULL;
+    if (!neg) {
+        if (n == 4 && !strcmp(v[2], "5")) {
+            d->enable_secret = xstrdup(v[3]);
+        } else if (n == 4 && !strcmp(v[2], "0")) {
+            char e[64];
+            secret_encode(v[3], e, sizeof e);
+            d->enable_secret = xstrdup(e);
+        } else {
+            if (d->enable_password && !strcmp(d->enable_password, v[n - 1]) && s->script != 2)
+                out(s, "The enable secret you have chosen is the same as your enable password.\n"
+                       "This is not recommended.  Re-enter the enable secret.\n\n");
+            char e[64];
+            secret_encode(v[n - 1], e, sizeof e);
+            d->enable_secret = xstrdup(e);
+        }
+    }
+    changed(s);
+    return 0;
+}
+
+static int c_enable_password(Session *s, char **v, int n, int neg)
+{
+    Device *d = D(s);
+    free(d->enable_password);
+    d->enable_password = NULL;
+    d->enable_password_enc = 0;
+    if (!neg) {
+        if (n == 4 && !strcmp(v[2], "7")) {
+            char p[128];
+            if (type7_decode(v[3], p, sizeof p) < 0) {
+                out(s, "Invalid encrypted password\n");
+                return 0;
+            }
+            d->enable_password = xstrdup(p);
+            d->enable_password_enc = 1;
+        } else {
+            d->enable_password = xstrdup(v[n - 1]);
+            d->enable_password_enc = d->password_encryption;
+        }
+    }
+    changed(s);
+    return 0;
+}
+
+static int c_pw_encryption(Session *s, char **v, int n, int neg)
+{
+    (void)v, (void)n;
+    Device *d = D(s);
+    d->password_encryption = !neg;
+    if (!neg) {
+        /* what is there is encrypted now, and stays so */
+        if (d->enable_password)
+            d->enable_password_enc = 1;
+        if (d->con.password)
+            d->con.pw_enc = 1;
+        if (d->vty.password)
+            d->vty.pw_enc = 1;
+    }
+    changed(s);
+    return 0;
+}
+
+static int c_banner(Session *s, char **v, int n, int neg)
+{
+    (void)v, (void)n;
+    Device *d = D(s);
+    if (neg) {
+        free(d->banner_motd);
+        d->banner_motd = NULL;
+        changed(s);
+        return 0;
+    }
+    const char *t = line_from_word(2);
+    /* the delimiter: one character, or ^C as configs write it */
+    char delim[3] = { t[0], 0, 0 };
+    if (t[0] == '^' && t[1] == 'C')
+        delim[1] = 'C';
+    const char *body = t + strlen(delim);
+    const char *close = strstr(body, delim);
+    if (close) {
+        free(d->banner_motd);
+        d->banner_motd = xstrndup(body, (size_t)(close - body));
+        changed(s);
+        return 0;
+    }
+    snprintf(s->ask_cmd, sizeof s->ask_cmd, "%s%s", delim, body);
+    if (*body)
+        strncat(s->ask_cmd, "\n", sizeof s->ask_cmd - strlen(s->ask_cmd) - 1);
+    char q[120];
+    snprintf(q, sizeof q, "Enter TEXT message.  End with the character '%s'.\n", delim[1] ? "^C" : delim);
+    ask(s, ASK_BANNER, q);
+    return 0;
+}
+
+static int c_line(Session *s, char **v, int n, int neg)
+{
+    (void)neg;
+    s->line_kind = !strcmp(v[1], "vty");
+    if (s->line_kind && n == 4 && atoi(v[3]) < atoi(v[2])) {
+        caret_word(s, 3);
+        return 0;
+    }
+    s->mode = M_LINE;
+    return 0;
+}
+
+static int c_cdp(Session *s, char **v, int n, int neg)
+{
+    (void)v, (void)n;
+    D(s)->cdp = !neg;
+    changed(s);
+    return 0;
+}
+
+static int c_ignore(Session *s, char **v, int n, int neg)
+{
+    (void)s, (void)v, (void)n, (void)neg;
+    return 0;
+}
+
+static int c_do(Session *s, char **v, int n, int neg)
+{
+    (void)v, (void)n, (void)neg;
+    int mode = s->mode;
+    const char *rest = line_from_word(1);
+    int base = s->base + (int)(rest - line_from_word(0));
+    s->mode = M_PRIV;
+    char copy[512];
+    snprintf(copy, sizeof copy, "%s", rest);
+    cli_exec(s, copy, base);
+    if (s->mode == M_PRIV || s->mode == M_USER)
+        s->mode = mode;
+    return 0;
+}
+
+/* --- interfaces ------------------------------------------------------------------------------- */
+
+static int c_shutdown(Session *s, char **v, int n, int neg)
+{
+    (void)v, (void)n;
+    int l[MAX_IF], nl = targets(s, l);
+    for (int k = 0; k < nl; k++)
+        D(s)->ifs[l[k]].shutdown = !neg;
+    changed(s);
+    return 0;
+}
+
+static int c_description(Session *s, char **v, int n, int neg)
+{
+    (void)v, (void)n;
+    int l[MAX_IF], nl = targets(s, l);
+    const char *t = neg ? NULL : line_from_word(1);
+    for (int k = 0; k < nl; k++) {
+        Iface *f = &D(s)->ifs[l[k]];
+        free(f->description);
+        f->description = t ? xstrndup(t, 240) : NULL;
+    }
+    changed(s);
+    return 0;
+}
+
+static int c_ip_address(Session *s, char **v, int n, int neg)
+{
+    (void)n;
+    Device *d = D(s);
+    if (s->mode == M_RANGE) {
+        caret_word(s, 1);
+        return 0;
+    }
+    Iface *f = cur(s);
+    if (d->type == DEV_SWITCH && f->kind == IF_PHYS) {
+        caret_word(s, 1);
+        return 0;
+    }
+    if (neg) {
+        f->ip = f->mask = 0;
+        f->ip_set = 0;
+        changed(s);
+        return 0;
+    }
+    if (f->kind == IF_SUB && !f->encap_vlan) {
+        out(s, "\n% Configuring IP routing on a LAN subinterface is only allowed if that "
+               "subinterface is already configured as part of an IEEE 802.10, IEEE 802.1Q, "
+               "or ISL vLAN.\n\n");
+        return 0;
+    }
+    uint32_t ip, mask;
+    ip_parse(v[2], &ip);
+    ip_parse(v[3], &mask);
+    char ipb[16];
+    ip_str(ip, ipb);
+    if (!mask_valid(mask)) {
+        outf(s, "Bad mask 0x%X for address %s\n", mask, ipb);
+        return 0;
+    }
+    int len = mask_len(mask);
+    if (len < 31 && ((ip & ~mask) == 0 || (ip & ~mask) == ~mask)) {
+        outf(s, "Bad mask /%d for address %s\n", len, ipb);
+        return 0;
+    }
+    for (int i = 0; i < d->nif; i++) {
+        Iface *o = &d->ifs[i];
+        if (i == s->cur_if || !o->exists || !o->ip_set)
+            continue;
+        uint32_t m = o->mask < mask ? o->mask : mask;
+        if ((o->ip & m) == (ip & m)) {
+            char nb[16];
+            ip_str(ip & mask, nb);
+            outf(s, "%% %s overlaps with %s\n", nb, o->name);
+            return 0;
+        }
+    }
+    f->ip = ip;
+    f->mask = mask;
+    f->ip_set = 1;
+    changed(s);
+    return 0;
+}
+
+static int c_speed(Session *s, char **v, int n, int neg)
+{
+    (void)n;
+    int l[MAX_IF], nl = targets(s, l);
+    for (int k = 0; k < nl; k++) {
+        Iface *f = &D(s)->ifs[l[k]];
+        snprintf(f->speed, sizeof f->speed, "%s", neg || !strcmp(v[1], "auto") ? "" : v[1]);
+    }
+    changed(s);
+    return 0;
+}
+
+static int c_duplex(Session *s, char **v, int n, int neg)
+{
+    (void)n;
+    int l[MAX_IF], nl = targets(s, l);
+    for (int k = 0; k < nl; k++) {
+        Iface *f = &D(s)->ifs[l[k]];
+        snprintf(f->duplex, sizeof f->duplex, "%s", neg || !strcmp(v[1], "auto") ? "" : v[1]);
+    }
+    changed(s);
+    return 0;
+}
+
+static int l2_only(Session *s)
+{
+    if (s->mode != M_RANGE && cur(s)->kind != IF_PHYS) {
+        caret_word(s, 0);
+        return 0;
+    }
+    return 1;
+}
+
+static int c_sw_mode(Session *s, char **v, int n, int neg)
+{
+    if (!l2_only(s))
+        return 0;
+    int mode = SW_DYN_AUTO;
+    if (!neg) {
+        if (!strcmp(v[2], "access"))
+            mode = SW_ACCESS;
+        else if (!strcmp(v[2], "trunk"))
+            mode = SW_TRUNK;
+        else if (n > 3 && !strcmp(v[3], "desirable"))
+            mode = SW_DYN_DESIRABLE;
+    }
+    int l[MAX_IF], nl = targets(s, l);
+    for (int k = 0; k < nl; k++) {
+        Iface *f = &D(s)->ifs[l[k]];
+        if ((mode == SW_DYN_AUTO || mode == SW_DYN_DESIRABLE) && f->nonegotiate) {
+            out(s, "Command rejected: Conflict between 'nonegotiate' and 'dynamic' status.\n");
+            return 0;
+        }
+    }
+    for (int k = 0; k < nl; k++)
+        D(s)->ifs[l[k]].sw_mode = mode;
+    changed(s);
+    return 0;
+}
+
+static int c_sw_access_vlan(Session *s, char **v, int n, int neg)
+{
+    (void)n;
+    if (!l2_only(s))
+        return 0;
+    Device *d = D(s);
+    int id = neg ? 1 : atoi(v[3]);
+    if (!neg && !d->vlan_name[id]) {
+        outf(s, "%% Access VLAN does not exist. Creating vlan %d\n", id);
+        vlan_create(d, id);
+    }
+    int l[MAX_IF], nl = targets(s, l);
+    for (int k = 0; k < nl; k++)
+        d->ifs[l[k]].access_vlan = id;
+    changed(s);
+    return 0;
+}
+
+static int c_sw_native(Session *s, char **v, int n, int neg)
+{
+    (void)n;
+    if (!l2_only(s))
+        return 0;
+    int id = neg ? 1 : atoi(v[4]);
+    int l[MAX_IF], nl = targets(s, l);
+    for (int k = 0; k < nl; k++)
+        D(s)->ifs[l[k]].native_vlan = id;
+    changed(s);
+    return 0;
+}
+
+static int c_sw_allowed(Session *s, char **v, int n, int neg)
+{
+    if (!l2_only(s))
+        return 0;
+    int l[MAX_IF], nl = targets(s, l);
+    const char *op = n > 4 ? v[4] : "";
+    const char *list = v[n - 1];
+    unsigned char set[MAX_VLAN + 1];
+    memset(set, 0, sizeof set);
+    int lists = strcmp(op, "all") && strcmp(op, "none") && !neg;
+    if (lists && parse_vlan_list(list, set, 1) < 0) {
+        out(s, "Command rejected: Bad VLAN allowed list. You have to include all default vlans, "
+               "e.g. 1-2,1002-1005.\n");
+        return 0;
+    }
+    for (int k = 0; k < nl; k++) {
+        unsigned char *a = D(s)->ifs[l[k]].allowed;
+        if (neg || !strcmp(op, "all"))
+            memset(a, 1, MAX_VLAN + 1);
+        else if (!strcmp(op, "none"))
+            memset(a, 0, MAX_VLAN + 1);
+        else if (!strcmp(op, "add"))
+            for (int x = 1; x <= MAX_VLAN; x++)
+                a[x] |= set[x];
+        else if (!strcmp(op, "remove"))
+            for (int x = 1; x <= MAX_VLAN; x++)
+                a[x] &= (unsigned char)!set[x];
+        else if (!strcmp(op, "except"))
+            for (int x = 1; x <= MAX_VLAN; x++)
+                a[x] = !set[x];
+        else
+            memcpy(a, set, sizeof set);
+    }
+    changed(s);
+    return 0;
+}
+
+static int c_sw_nonego(Session *s, char **v, int n, int neg)
+{
+    (void)v, (void)n;
+    if (!l2_only(s))
+        return 0;
+    int l[MAX_IF], nl = targets(s, l);
+    if (!neg)
+        for (int k = 0; k < nl; k++) {
+            int m = D(s)->ifs[l[k]].sw_mode;
+            if (m == SW_DYN_AUTO || m == SW_DYN_DESIRABLE) {
+                out(s, "Command rejected: Conflict between 'nonegotiate' and 'dynamic' status.\n");
+                return 0;
+            }
+        }
+    for (int k = 0; k < nl; k++)
+        D(s)->ifs[l[k]].nonegotiate = !neg;
+    changed(s);
+    return 0;
+}
+
+static int c_encap(Session *s, char **v, int n, int neg)
+{
+    Device *d = D(s);
+    Iface *f = cur(s);
+    if (neg) {
+        f->encap_vlan = f->encap_native = 0;
+        f->ip = f->mask = 0;
+        f->ip_set = 0;
+        changed(s);
+        return 0;
+    }
+    int id = atoi(v[2]);
+    for (int i = 0; i < d->nif; i++) {
+        Iface *o = &d->ifs[i];
+        if (i != s->cur_if && o->exists && o->kind == IF_SUB && o->parent == f->parent && o->encap_vlan == id) {
+            outf(s, "Configuration of multiple subinterfaces of the same main interface with the same "
+                    "VID (%d) is not permitted.\nThis VID is already configured on %s.\n", id, o->name);
+            return 0;
+        }
+    }
+    f->encap_vlan = id;
+    f->encap_native = n > 3;
+    changed(s);
+    return 0;
+}
+
+/* --- lines -------------------------------------------------------------------------------------- */
+
+static Line *L(Session *s)
+{
+    return s->line_kind ? &s->dev->vty : &s->dev->con;
+}
+
+static int c_password(Session *s, char **v, int n, int neg)
+{
+    Line *l = L(s);
+    free(l->password);
+    l->password = NULL;
+    l->pw_enc = 0;
+    if (!neg) {
+        if (n == 3 && !strcmp(v[1], "7")) {
+            char p[128];
+            if (type7_decode(v[2], p, sizeof p) < 0) {
+                out(s, "Invalid encrypted password\n");
+                return 0;
+            }
+            l->password = xstrdup(p);
+            l->pw_enc = 1;
+        } else {
+            l->password = xstrdup(line_from_word(1));
+            l->pw_enc = s->dev->password_encryption;
+        }
+    }
+    l->set = 1;
+    changed(s);
+    return 0;
+}
+
+static int c_login(Session *s, char **v, int n, int neg)
+{
+    (void)v;
+    L(s)->login = neg ? 0 : n == 2 ? 2 : 1;
+    if (!neg && n == 1 && !L(s)->password && s->script != 2)
+        out(s, "% Login disabled on line 0, until 'password' is set\n");
+    L(s)->set = 1;
+    changed(s);
+    return 0;
+}
+
+static int c_logsync(Session *s, char **v, int n, int neg)
+{
+    (void)v, (void)n;
+    L(s)->logging_sync = !neg;
+    changed(s);
+    return 0;
+}
+
+static int c_exec_timeout(Session *s, char **v, int n, int neg)
+{
+    Line *l = L(s);
+    if (neg) {
+        l->exec_timeout_min = 10;
+        l->exec_timeout_sec = 0;
+    } else {
+        l->exec_timeout_min = atoi(v[1]);
+        l->exec_timeout_sec = n > 2 ? atoi(v[2]) : 0;
+    }
+    changed(s);
+    return 0;
+}
+
+static int c_transport(Session *s, char **v, int n, int neg)
+{
+    (void)n;
+    Line *l = L(s);
+    if (neg || !strcmp(v[2], "all")) {
+        l->transport_ssh = l->transport_telnet = 1;
+    } else {
+        l->transport_ssh = !strcmp(v[2], "ssh") || (n > 3 && !strcmp(v[3], "ssh"));
+        l->transport_telnet = !strcmp(v[2], "telnet") || (n > 3 && !strcmp(v[3], "telnet"));
+    }
+    changed(s);
+    return 0;
+}
+
+/* --- answers to questions ---------------------------------------------------------------------------- */
+
+static int yes(const char *a)
+{
+    return !*a || !strcasecmp(a, "y") || !strcasecmp(a, "yes");
+}
+
+static void reload_now(Session *s)
+{
+    Device *d = D(s);
+    if (!s->script)
+        out(s, "\n");
+    do_reload(d);
+}
+
+void cli_answer(Session *s, const char *a)
+{
+    Device *d = D(s);
+    int what = s->asking;
+    s->asking = 0;
+    switch (what) {
+    case ASK_PASSWORD_ENABLE: {
+        int ok = d->enable_secret ? secret_match(d->enable_secret, a)
+                                  : d->enable_password && !strcmp(d->enable_password, a);
+        if (ok) {
+            s->mode = M_PRIV;
+        } else if (++s->pw_tries < 3) {
+            ask(s, ASK_PASSWORD_ENABLE, "Password: ");
+        } else {
+            out(s, "% Bad secrets\n\n");
+        }
+        break;
+    }
+    case ASK_PASSWORD_LOGIN:
+        if (d->con.password && !strcmp(d->con.password, a)) {
+            s->logged_in = 1;
+            out(s, "\n");
+        } else if (++s->pw_tries < 3) {
+            ask(s, ASK_PASSWORD_LOGIN, "Password: ");
+        } else {
+            out(s, "% Bad passwords\n\n");
+            s->waiting_return = 1;
+            outf(s, "\n%s con0 is now available\n\n\n\n\n\nPress RETURN to get started.\n", d->hostname);
+        }
+        break;
+    case ASK_COPY_SRCDEST:
+        if (!*a || !strncasecmp("terminal", a, strlen(a))) {
+            out(s, "Enter configuration commands, one per line.  End with CNTL/Z.\n");
+            s->mode = M_CONFIG;
+        } else
+            out(s, "?Must be \"terminal\", \"memory\" or \"network\"\n");
+        break;
+    case ASK_COPY_DEST:
+        if (!*a || !strcmp(a, "startup-config"))
+            save_config(s);
+        else
+            outf(s, "%%Error opening flash:%s (Permission denied)\n", a);
+        break;
+    case ASK_CONFIRM_ERASE:
+        if (yes(a)) {
+            free(d->startup);
+            d->startup = NULL;
+            out(s, "[OK]\nErase of nvram: complete\n");
+            if (s->script != 2)
+                dev_log_later(d, 200, "%%SYS-7-NV_BLOCK_INIT: Initialized the geometry of nvram");
+            lab_changed();
+        }
+        break;
+    case ASK_SAVE_RELOAD:
+        if (!strcasecmp(a, "yes") || !strcasecmp(a, "y")) {
+            save_config(s);
+        } else if (strcasecmp(a, "no") && strcasecmp(a, "n")) {
+            ask(s, ASK_SAVE_RELOAD, "% Please answer 'yes' or 'no'.\nSystem configuration has been modified. Save? [yes/no]: ");
+            break;
+        }
+        ask(s, ASK_CONFIRM_RELOAD, "Proceed with reload? [confirm]");
+        break;
+    case ASK_CONFIRM_RELOAD:
+        if (yes(a))
+            reload_now(s);
+        break;
+    case ASK_DELETE_NAME: {
+        char f[256];
+        snprintf(f, sizeof f, "%s", *a ? a : s->ask_cmd);
+        snprintf(s->ask_cmd, sizeof s->ask_cmd, "%s", f);
+        char q[300];
+        snprintf(q, sizeof q, "Delete flash:/%s? [confirm]", f);
+        ask(s, ASK_DELETE_CONFIRM, q);
+        break;
+    }
+    case ASK_DELETE_CONFIRM:
+        if (yes(a)) {
+            if (d->type == DEV_SWITCH && !strcmp(s->ask_cmd, "vlan.dat")) {
+                vlan_defaults(d);
+                lab_changed();
+            } else {
+                outf(s, "%%Error deleting flash:/%s (No such file or directory)\n", s->ask_cmd);
+            }
+        }
+        break;
+    case ASK_BANNER: {
+        /* lines until the delimiter */
+        const char *delim = s->ask_cmd[0] == '^' && s->ask_cmd[1] == 'C' ? "^C" : (char[]){ s->ask_cmd[0], 0 };
+        size_t dl = strlen(delim);
+        const char *end = strstr(a, delim);
+        Buf b = {0};
+        buf_adds(&b, s->ask_cmd + dl);
+        if (end) {
+            buf_add(&b, a, (size_t)(end - a));
+            /* drop the newline before the closing delimiter */
+            if (b.len && b.s[b.len - 1] == '\n' && end == a)
+                b.s[--b.len] = '\0';
+            free(d->banner_motd);
+            d->banner_motd = buf_take(&b);
+            changed(s);
+        } else {
+            buf_adds(&b, a);
+            buf_adds(&b, "\n");
+            char keep[512];
+            snprintf(keep, sizeof keep, "%s%s", delim, b.s);
+            snprintf(s->ask_cmd, sizeof s->ask_cmd, "%s", keep);
+            buf_free(&b);
+            s->asking = ASK_BANNER;
+        }
+        break;
+    }
+    }
+}
+
+/* --- the table ------------------------------------------------------------------------------------------ */
+
+#define IFS (MODE(M_IF) | MODE(M_SUBIF) | MODE(M_RANGE))
+#define CFGS (CONF | IFS | MODE(M_LINE) | MODE(M_VLAN))
+
+const Cmd CMDS[] = {
+    /* exec */
+    { EXEC, 0, "enable", "Turn on privileged commands", c_enable, 0 },
+    { PRIV, 0, "disable", "Turn off privileged commands", c_disable, 0 },
+    { EXEC, 0, "exit", "Exit from the EXEC", c_exit_exec, 0 },
+    { EXEC, 0, "logout", "Exit from the EXEC", c_exit_exec, 0 },
+    { EXEC, 0, "ping A.B.C.D", "Send echo messages|Ping destination address or hostname", c_ping, 0 },
+    { EXEC, 0, "ping A.B.C.D source A.B.C.D", "Send echo messages|Ping destination address or hostname|specify source address or name|Source address", c_ping_src, 0 },
+    { EXEC, 0, "ping A.B.C.D source IF", "Send echo messages|Ping destination address or hostname|specify source address or name|", c_ping_src, 0 },
+    { EXEC, 0, "ping A.B.C.D repeat <1-2147483647>", "Send echo messages|Ping destination address or hostname|specify repeat count|Repeat count", c_ping_rep, 0 },
+    { EXEC, 0, "ping WORD", "Send echo messages|Ping destination address or hostname", c_ping, F_HIDDEN },
+    { EXEC, 0, "traceroute A.B.C.D", "Trace route to destination|Trace route to destination address or hostname", c_trace, 0 },
+    { EXEC, 0, "traceroute WORD", "Trace route to destination|Trace route to destination address or hostname", c_trace, F_HIDDEN },
+    { EXEC, 0, "terminal length <0-512>", "Set terminal line parameters|Set number of lines on a screen|Number of lines on screen (0 for no pausing)", c_term_len, 0 },
+    { PRIV, 0, "configure terminal", "Enter configuration mode|Configure from the terminal", c_conf_t, 0 },
+    { PRIV, 0, "configure", "Enter configuration mode", c_conf, F_HIDDEN },
+    { PRIV, 0, "copy running-config startup-config", "Copy from one file to another|Copy from current system configuration|Copy to startup configuration", c_copy_rs, 0 },
+    { PRIV, 0, "copy startup-config running-config", "Copy from one file to another|Copy from startup configuration|Update (merge with) current system configuration", c_copy_sr, 0 },
+    { PRIV, 0, "write", "Write running configuration to memory, network, or terminal", c_write, 0 },
+    { PRIV, 0, "write memory", "Write running configuration to memory, network, or terminal|Write to NV memory", c_write, 0 },
+    { PRIV, 0, "write erase", "Write running configuration to memory, network, or terminal|Erase NV memory", c_erase, 0 },
+    { PRIV, 0, "write terminal", "Write running configuration to memory, network, or terminal|Write to terminal", c_write_term, 0 },
+    { PRIV, 0, "erase startup-config", "Erase a filesystem|Erase contents of configuration memory", c_erase, 0 },
+    { PRIV, 0, "erase nvram:", "Erase a filesystem|Filesystem to be erased", c_erase, 0 },
+    { PRIV, 0, "reload", "Halt and perform a cold restart", c_reload, 0 },
+    { PRIV, SWI, "delete WORD", "Delete a file|Name of file to delete", c_delete, 0 },
+    { PRIV, 0, "clear arp-cache", "Reset functions|Clear the entire ARP cache", c_clear_arp, 0 },
+    { PRIV, SWI, "clear mac address-table dynamic", "Reset functions|MAC forwarding table|MAC forwarding table|dynamic entry type", c_clear_mac, 0 },
+
+    /* show */
+    { PRIV, 0, "show running-config", "Show running system information|Current operating configuration", sh_run, 0 },
+    { PRIV, 0, "show running-config interface IF", "Show running system information|Current operating configuration|Show interface configuration|", sh_run_if, 0 },
+    { PRIV, 0, "show startup-config", "Show running system information|Contents of startup configuration", sh_start, 0 },
+    { EXEC, 0, "show ip interface brief", "Show running system information|IP information|IP interface status and configuration|Brief summary of IP status and configuration", sh_ip_int_brief, 0 },
+    { EXEC, 0, "show ip route", "Show running system information|IP information|IP routing table", sh_ip_route, 0 },
+    { EXEC, 0, "show ip route static", "Show running system information|IP information|IP routing table|Static routes", sh_ip_route, 0 },
+    { EXEC, 0, "show ip route connected", "Show running system information|IP information|IP routing table|Connected networks", sh_ip_route, 0 },
+    { EXEC, 0, "show ip arp", "Show running system information|IP information|IP ARP table", sh_arp, 0 },
+    { EXEC, 0, "show arp", "Show running system information|ARP table", sh_arp, 0 },
+    { EXEC, 0, "show interfaces", "Show running system information|Interface status and configuration", sh_interfaces, 0 },
+    { EXEC, 0, "show interfaces IF", "Show running system information|Interface status and configuration|", sh_interfaces, 0 },
+    { EXEC, 0, "show interfaces description", "Show running system information|Interface status and configuration|Show interface description", sh_int_desc, 0 },
+    { EXEC, SWI, "show interfaces trunk", "Show running system information|Interface status and configuration|Show interface trunk information", sh_int_trunk, 0 },
+    { EXEC, SWI, "show interfaces status", "Show running system information|Interface status and configuration|Show interface line status", sh_int_status, 0 },
+    { EXEC, SWI, "show interfaces switchport", "Show running system information|Interface status and configuration|Show interface switchport information", sh_int_switchport, 0 },
+    { EXEC, SWI, "show interfaces IF switchport", "Show running system information|Interface status and configuration||Show interface switchport information", sh_int_switchport, 0 },
+    { EXEC, SWI, "show vlan", "Show running system information|VTP VLAN status", sh_vlan, 0 },
+    { EXEC, SWI, "show vlan brief", "Show running system information|VTP VLAN status|VTP all VLAN status in brief", sh_vlan, 0 },
+    { EXEC, SWI, "show mac address-table", "Show running system information|MAC configuration|MAC forwarding table", sh_mac, 0 },
+    { EXEC, SWI, "show mac address-table dynamic", "Show running system information|MAC configuration|MAC forwarding table|dynamic entry type", sh_mac, 0 },
+    { EXEC, 0, "show version", "Show running system information|System hardware and software status", sh_version, 0 },
+    { EXEC, 0, "show history", "Show running system information|Display the session command history", sh_history, 0 },
+    { EXEC, 0, "show cdp neighbors", "Show running system information|CDP information|CDP neighbor entries", sh_cdp, 0 },
+    { EXEC, 0, "show cdp neighbors detail", "Show running system information|CDP information|CDP neighbor entries|Show detailed information", sh_cdp, 0 },
+    { EXEC, 0, "show clock", "Show running system information|Display the system clock", sh_clock, 0 },
+    { EXEC, SWI, "show flash:", "Show running system information|display information about flash: file system", sh_flash, 0 },
+
+    /* global configuration */
+    { CONF, 0, "hostname WORD", "Set system's network name|This system's network name", c_hostname, 0 },
+    { CONF, 0, "hostname", "Set system's network name", c_no_hostname, F_ONLY_NO | F_HIDDEN },
+    { CONF, 0, "interface IFNEW", "Select an interface to configure|", c_interface, F_NO },
+    { CONF, SWI, "interface range IFRANGE", "Select an interface to configure|interface range command|", c_if_range, 0 },
+    { CONF, SWI, "vlan <1-4094>", "Vlan commands|ISL VLAN IDs 1-1005", c_vlan, F_NO },
+    { CONF, RTR, "ip route A.B.C.D A.B.C.D A.B.C.D", "Global IP configuration subcommands|Establish static routes|Destination prefix|Destination prefix mask|Forwarding router's address", c_route_nh, F_NO },
+    { CONF, RTR, "ip route A.B.C.D A.B.C.D A.B.C.D <1-255>", "Global IP configuration subcommands|Establish static routes|Destination prefix|Destination prefix mask|Forwarding router's address|Distance metric for this route", c_route_nh, F_NO },
+    { CONF, RTR, "ip route A.B.C.D A.B.C.D IF", "Global IP configuration subcommands|Establish static routes|Destination prefix|Destination prefix mask|", c_route_if, F_NO },
+    { CONF, RTR, "ip route A.B.C.D A.B.C.D IF A.B.C.D", "Global IP configuration subcommands|Establish static routes|Destination prefix|Destination prefix mask||Forwarding router's address", c_route_if, F_NO },
+    { CONF, RTR, "ip route A.B.C.D A.B.C.D", "Global IP configuration subcommands|Establish static routes|Destination prefix|Destination prefix mask", c_route_no, F_ONLY_NO },
+    { CONF, SWI, "ip default-gateway A.B.C.D", "Global IP configuration subcommands|Specify default gateway (if not routing IP)|IP address of default gateway", c_default_gw, F_NO },
+    { CONF, SWI, "ip default-gateway", "Global IP configuration subcommands|Specify default gateway (if not routing IP)", c_default_gw, F_ONLY_NO | F_HIDDEN },
+    { CONF, 0, "ip domain-lookup", "Global IP configuration subcommands|Enable IP Domain Name System hostname translation", c_domain_lookup, F_NO },
+    { CONF, 0, "ip domain lookup", "Global IP configuration subcommands|IP DNS Resolver|Enable IP Domain Name System hostname translation", c_domain_lookup, F_NO },
+    { CONF, 0, "ip domain-name WORD", "Global IP configuration subcommands|Define the default domain name|Default domain name", c_domain_name, F_NO },
+    { CONF, 0, "ip domain name WORD", "Global IP configuration subcommands|IP DNS Resolver|Define the default domain name|Default domain name", c_domain_name, F_NO },
+    { CONF, 0, "enable secret WORD", "Modify enable password parameters|Assign the privileged level secret (MAX of 25 characters)|The UNENCRYPTED (cleartext) 'enable' secret", c_enable_secret, F_NO },
+    { CONF, 0, "enable secret 0 WORD", "Modify enable password parameters|Assign the privileged level secret (MAX of 25 characters)|Specifies an UNENCRYPTED password will follow|The UNENCRYPTED (cleartext) 'enable' secret", c_enable_secret, 0 },
+    { CONF, 0, "enable secret 5 WORD", "Modify enable password parameters|Assign the privileged level secret (MAX of 25 characters)|Specifies a MD5 HASHED secret will follow|The MD5 HASHED 'enable' secret string", c_enable_secret, 0 },
+    { CONF, 0, "enable secret", "Modify enable password parameters|Assign the privileged level secret (MAX of 25 characters)", c_enable_secret, F_ONLY_NO | F_HIDDEN },
+    { CONF, 0, "enable password WORD", "Modify enable password parameters|Assign the privileged level password (MAX of 25 characters)|The UNENCRYPTED (cleartext) 'enable' password", c_enable_password, F_NO },
+    { CONF, 0, "enable password 7 WORD", "Modify enable password parameters|Assign the privileged level password (MAX of 25 characters)|Specifies a HIDDEN password will follow|The HIDDEN 'enable' password string", c_enable_password, 0 },
+    { CONF, 0, "enable password", "Modify enable password parameters|Assign the privileged level password (MAX of 25 characters)", c_enable_password, F_ONLY_NO | F_HIDDEN },
+    { CONF, 0, "service password-encryption", "Modify use of network based services|Encrypt system passwords", c_pw_encryption, F_NO },
+    { CONF, 0, "banner motd LINE", "Define a login banner|Set Message of the Day banner|c  banner-text c, where 'c' is a delimiting character", c_banner, 0 },
+    { CONF, 0, "banner motd", "Define a login banner|Set Message of the Day banner", c_banner, F_ONLY_NO | F_HIDDEN },
+    { CONF, 0, "line console <0-0>", "Configure a terminal line|Primary terminal line|First Line number", c_line, 0 },
+    { CONF, 0, "line vty <0-15>", "Configure a terminal line|Virtual terminal|First Line number", c_line, 0 },
+    { CONF, 0, "line vty <0-15> <1-15>", "Configure a terminal line|Virtual terminal|First Line number|Last Line number", c_line, 0 },
+    { CONF, 0, "cdp run", "Global CDP configuration subcommands|", c_cdp, F_NO },
+    /* what show running-config prints and copy start run reads back */
+    { CONF, 0, "version WORD", "", c_ignore, F_HIDDEN },
+    { CONF, 0, "service LINE", "", c_ignore, F_HIDDEN | F_NO },
+    { CONF, 0, "boot-start-marker", "", c_ignore, F_HIDDEN },
+    { CONF, 0, "boot-end-marker", "", c_ignore, F_HIDDEN },
+    { CONF, 0, "aaa new-model", "", c_ignore, F_HIDDEN | F_NO },
+    { CONF, 0, "ip cef", "", c_ignore, F_HIDDEN | F_NO },
+    { CONF, 0, "ipv6 cef", "", c_ignore, F_HIDDEN | F_NO },
+    { CONF, 0, "ip forward-protocol nd", "", c_ignore, F_HIDDEN },
+    { CONF, 0, "ip http LINE", "", c_ignore, F_HIDDEN | F_NO },
+    { CONF, 0, "control-plane", "", c_ignore, F_HIDDEN },
+    { CONF, 0, "scheduler LINE", "", c_ignore, F_HIDDEN },
+    { CONF, 0, "system LINE", "", c_ignore, F_HIDDEN },
+    { CONF, 0, "spanning-tree LINE", "", c_ignore, F_HIDDEN },
+    { CONF, 0, "vlan internal LINE", "", c_ignore, F_HIDDEN },
+    { CONF, 0, "line aux <0-0>", "", c_ignore, F_HIDDEN },
+
+    /* every configuration mode */
+    { CFGS, 0, "end", "Exit from configure mode", c_end, 0 },
+    { CONF, 0, "exit", "Exit from configure mode", c_exit, 0 },
+    { IFS, 0, "exit", "Exit from interface configuration mode", c_exit, 0 },
+    { MODE(M_LINE), 0, "exit", "Exit from line configuration mode", c_exit, 0 },
+    { MODE(M_VLAN), 0, "exit", "Apply changes, bump revision number, and exit mode", c_exit, 0 },
+    { CFGS, 0, "do LINE", "To run exec commands in config mode|Exec Command", c_do, 0 },
+
+    /* interfaces */
+    { IFS, 0, "shutdown", "Shutdown the selected interface", c_shutdown, F_NO },
+    { IFS, 0, "description LINE", "Interface specific description|Up to 240 characters describing this interface", c_description, F_NO },
+    { IFS, 0, "description", "Interface specific description", c_description, F_ONLY_NO | F_HIDDEN },
+    { IFS, 0, "ip address A.B.C.D A.B.C.D", "Interface Internet Protocol config commands|Set the IP address of an interface|IP address|IP subnet mask", c_ip_address, F_NO },
+    { IFS, 0, "ip address", "Interface Internet Protocol config commands|Set the IP address of an interface", c_ip_address, F_ONLY_NO | F_HIDDEN },
+    { IFS, 0, "speed 10", "Configure speed operation.|Force 10 Mbps operation", c_speed, F_NO },
+    { IFS, 0, "speed 100", "Configure speed operation.|Force 100 Mbps operation", c_speed, F_NO },
+    { IFS, 0, "speed 1000", "Configure speed operation.|Force 1000 Mbps operation", c_speed, F_NO },
+    { IFS, 0, "speed auto", "Configure speed operation.|Enable AUTO speed configuration", c_speed, F_NO },
+    { IFS, 0, "speed", "Configure speed operation.", c_speed, F_ONLY_NO | F_HIDDEN },
+    { IFS, 0, "duplex auto", "Configure duplex operation.|Enable AUTO duplex configuration", c_duplex, F_NO },
+    { IFS, 0, "duplex full", "Configure duplex operation.|Force full duplex operation", c_duplex, F_NO },
+    { IFS, 0, "duplex half", "Configure duplex operation.|Force half-duplex operation", c_duplex, F_NO },
+    { IFS, 0, "duplex", "Configure duplex operation.", c_duplex, F_ONLY_NO | F_HIDDEN },
+    { IFS, SWI, "switchport mode access", "Set switching mode characteristics|Set trunking mode of the interface|Set trunking mode to ACCESS unconditionally", c_sw_mode, F_NO },
+    { IFS, SWI, "switchport mode trunk", "Set switching mode characteristics|Set trunking mode of the interface|Set trunking mode to TRUNK unconditionally", c_sw_mode, F_NO },
+    { IFS, SWI, "switchport mode dynamic auto", "Set switching mode characteristics|Set trunking mode of the interface|Set trunking mode to dynamically negotiate access or trunk mode|Set trunking mode dynamic negotiation parameter to AUTO", c_sw_mode, F_NO },
+    { IFS, SWI, "switchport mode dynamic desirable", "Set switching mode characteristics|Set trunking mode of the interface|Set trunking mode to dynamically negotiate access or trunk mode|Set trunking mode dynamic negotiation parameter to DESIRABLE", c_sw_mode, F_NO },
+    { IFS, SWI, "switchport mode", "Set switching mode characteristics|Set trunking mode of the interface", c_sw_mode, F_ONLY_NO | F_HIDDEN },
+    { IFS, SWI, "switchport access vlan <1-4094>", "Set switching mode characteristics|Set access mode characteristics of the interface|Set VLAN when interface is in access mode|VLAN ID of the VLAN when this port is in access mode", c_sw_access_vlan, F_NO },
+    { IFS, SWI, "switchport access vlan", "Set switching mode characteristics|Set access mode characteristics of the interface|Set VLAN when interface is in access mode", c_sw_access_vlan, F_ONLY_NO | F_HIDDEN },
+    { IFS, SWI, "switchport trunk native vlan <1-4094>", "Set switching mode characteristics|Set trunking characteristics of the interface|Set trunking native characteristics when interface is in trunking mode|Set native VLAN when interface is in trunking mode|VLAN ID of the native VLAN when this port is in trunking mode", c_sw_native, F_NO },
+    { IFS, SWI, "switchport trunk native vlan", "Set switching mode characteristics|Set trunking characteristics of the interface|Set trunking native characteristics when interface is in trunking mode|Set native VLAN when interface is in trunking mode", c_sw_native, F_ONLY_NO | F_HIDDEN },
+    { IFS, SWI, "switchport trunk allowed vlan WORD", "Set switching mode characteristics|Set trunking characteristics of the interface|Set allowed VLAN characteristics when interface is in trunking mode|Set allowed VLANs when interface is in trunking mode|VLAN IDs of the allowed VLANs when this port is in trunking mode", c_sw_allowed, F_NO },
+    { IFS, SWI, "switchport trunk allowed vlan add WORD", "Set switching mode characteristics|Set trunking characteristics of the interface|Set allowed VLAN characteristics when interface is in trunking mode|Set allowed VLANs when interface is in trunking mode|add VLANs to the current list|VLAN IDs of the allowed VLANs when this port is in trunking mode", c_sw_allowed, 0 },
+    { IFS, SWI, "switchport trunk allowed vlan remove WORD", "Set switching mode characteristics|Set trunking characteristics of the interface|Set allowed VLAN characteristics when interface is in trunking mode|Set allowed VLANs when interface is in trunking mode|remove VLANs from the current list|VLAN IDs of disallowed VLANS when this port is in trunking mode", c_sw_allowed, 0 },
+    { IFS, SWI, "switchport trunk allowed vlan except WORD", "Set switching mode characteristics|Set trunking characteristics of the interface|Set allowed VLAN characteristics when interface is in trunking mode|Set allowed VLANs when interface is in trunking mode|all VLANs except the following|VLAN IDs of disallowed VLANS when this port is in trunking mode", c_sw_allowed, 0 },
+    { IFS, SWI, "switchport trunk allowed vlan all", "Set switching mode characteristics|Set trunking characteristics of the interface|Set allowed VLAN characteristics when interface is in trunking mode|Set allowed VLANs when interface is in trunking mode|all VLANs", c_sw_allowed, 0 },
+    { IFS, SWI, "switchport trunk allowed vlan none", "Set switching mode characteristics|Set trunking characteristics of the interface|Set allowed VLAN characteristics when interface is in trunking mode|Set allowed VLANs when interface is in trunking mode|no VLANs", c_sw_allowed, 0 },
+    { IFS, SWI, "switchport trunk allowed vlan", "Set switching mode characteristics|Set trunking characteristics of the interface|Set allowed VLAN characteristics when interface is in trunking mode|Set allowed VLANs when interface is in trunking mode", c_sw_allowed, F_ONLY_NO | F_HIDDEN },
+    { IFS, SWI, "switchport nonegotiate", "Set switching mode characteristics|Device will not engage in negotiation protocol on this interface", c_sw_nonego, F_NO },
+    { MODE(M_SUBIF), RTR, "encapsulation dot1Q <1-4094>", "Set encapsulation type for an interface|IEEE 802.1Q Virtual LAN|IEEE 802.1Q VLAN ID", c_encap, F_NO },
+    { MODE(M_SUBIF), RTR, "encapsulation dot1Q <1-4094> native", "Set encapsulation type for an interface|IEEE 802.1Q Virtual LAN|IEEE 802.1Q VLAN ID|Make this as native vlan", c_encap, 0 },
+    { MODE(M_SUBIF), RTR, "encapsulation dot1Q", "Set encapsulation type for an interface|IEEE 802.1Q Virtual LAN", c_encap, F_ONLY_NO | F_HIDDEN },
+
+    /* lines */
+    { MODE(M_LINE), 0, "password LINE", "Set a password|The UNENCRYPTED (cleartext) line password", c_password, F_NO },
+    { MODE(M_LINE), 0, "password 7 WORD", "Set a password|Specifies a HIDDEN password will follow|The HIDDEN line password string", c_password, 0 },
+    { MODE(M_LINE), 0, "password", "Set a password", c_password, F_ONLY_NO | F_HIDDEN },
+    { MODE(M_LINE), 0, "login", "Enable password checking", c_login, F_NO },
+    { MODE(M_LINE), 0, "login local", "Enable password checking|Local password checking", c_login, 0 },
+    { MODE(M_LINE), 0, "logging synchronous", "Modify message logging facilities|Synchronized message output", c_logsync, F_NO },
+    { MODE(M_LINE), 0, "exec-timeout <0-35791>", "Set the EXEC timeout|Timeout in minutes", c_exec_timeout, F_NO },
+    { MODE(M_LINE), 0, "exec-timeout <0-35791> <0-2147483>", "Set the EXEC timeout|Timeout in minutes|Timeout in seconds", c_exec_timeout, 0 },
+    { MODE(M_LINE), 0, "exec-timeout", "Set the EXEC timeout", c_exec_timeout, F_ONLY_NO | F_HIDDEN },
+    { MODE(M_LINE), 0, "transport input all", "Define transport protocols for line|Define which protocols to use when connecting to the terminal server|All protocols", c_transport, F_NO },
+    { MODE(M_LINE), 0, "transport input none", "Define transport protocols for line|Define which protocols to use when connecting to the terminal server|No protocols", c_transport, F_NO },
+    { MODE(M_LINE), 0, "transport input ssh", "Define transport protocols for line|Define which protocols to use when connecting to the terminal server|TCP/IP SSH protocol", c_transport, F_NO },
+    { MODE(M_LINE), 0, "transport input telnet", "Define transport protocols for line|Define which protocols to use when connecting to the terminal server|TCP/IP Telnet protocol", c_transport, F_NO },
+    { MODE(M_LINE), 0, "transport input telnet ssh", "Define transport protocols for line|Define which protocols to use when connecting to the terminal server|TCP/IP Telnet protocol|TCP/IP SSH protocol", c_transport, 0 },
+
+    /* VLANs */
+    { MODE(M_VLAN), SWI, "name WORD", "Ascii name of the VLAN|The ascii name for the VLAN", c_vlan_name, F_NO },
+    { MODE(M_VLAN), SWI, "name", "Ascii name of the VLAN", c_vlan_name, F_ONLY_NO | F_HIDDEN },
+};
+
+const int NCMDS = (int)(sizeof CMDS / sizeof *CMDS);
+
+/*
+ * Commands IOS has that netsim does not simulate. They are here so that
+ * abbreviations and ? behave as on IOS ("s" is ambiguous, "sh" is show):
+ * mode|devices|syntax|help of the last word.
+ */
+static const char *NOSIM[] = {
+    "U||access-enable|Create a temporary Access-List entry",
+    "U||access-profile|Apply user-profile to interface",
+    "U||connect|Open a terminal connection",
+    "U||crypto|Encryption related commands.",
+    "U||disconnect|Disconnect an existing network connection",
+    "U||help|Description of the interactive help system",
+    "U||lock|Lock the terminal",
+    "U||login|Log in as a particular user",
+    "U||mrinfo|Request neighbor and version information from a multicast router",
+    "U||mstat|Show statistics after multiple multicast traceroutes",
+    "U||mtrace|Trace reverse multicast path from destination to source",
+    "U||name-connection|Name an existing network connection",
+    "U||pad|Open a X.29 PAD connection",
+    "U||ppp|Start IETF Point-to-Point Protocol (PPP)",
+    "U||resume|Resume an active network connection",
+    "U||rlogin|Open an rlogin connection",
+    "U||set|Set system parameter (not config)",
+    "U||slip|Start Serial-line IP (SLIP)",
+    "U||ssh|Open a secure shell client connection",
+    "U||systat|Display information about terminal lines",
+    "U||tclquit|Quit Tool Command Language shell",
+    "U||tclsh|Tool Command Language shell",
+    "U||telnet|Open a telnet connection",
+    "U||tunnel|Open a tunnel connection",
+    "U||udptn|Open an udptn connection",
+    "U||where|List active connections",
+    "U||x28|Become an X.28 PAD",
+    "U||x3|Set X.3 parameters on PAD",
+    "P||archive|manage archive files",
+    "P||auto|Exec level Automation",
+    "P||calendar|Manage the hardware calendar",
+    "P||cd|Change current directory",
+    "P||clock|Manage the system clock",
+    "P||debug|Debugging functions (see also 'undebug')",
+    "P||dir|List files on a filesystem",
+    "P|R|delete|Delete a file",
+    "P||format|Format a filesystem",
+    "P||fsck|Fsck a filesystem",
+    "P||license|Licensing related commands",
+    "P||mkdir|Create new directory",
+    "P||monitor|Monitoring different system events",
+    "P||more|Display the contents of a file",
+    "P||no|Disable debugging informations",
+    "P||pwd|Display current working directory",
+    "P||release|Release a resource",
+    "P||rename|Rename a file",
+    "P||renew|Renew a resource",
+    "P||rmdir|Remove existing directory",
+    "P||send|Send a message to other tty lines",
+    "P||setup|Run the SETUP command facility",
+    "P||start-chat|Start a chat-script on a line",
+    "P||test|Test subsystems, memory, and interfaces",
+    "P||undebug|Disable debugging functions (see also 'undebug')",
+    "P||verify|Verify a file",
+    "P||which-route|Do OSI route table lookup and display results",
+    "P||clear counters|Clear counters on one or all interfaces",
+    "P||clear line|Reset a terminal line",
+    "P||clear ip|IP",
+    "P||copy flash:|Copy from flash: file system",
+    "P||copy tftp:|Copy from tftp: file system",
+    "U||show aaa|Show AAA values",
+    "U||show access-lists|List access lists",
+    "U||show controllers|Interface controller status",
+    "U||show debugging|State of each debugging option",
+    "U||show dhcp|Dynamic Host Configuration Protocol status",
+    "U|S|show etherchannel|EtherChannel information",
+    "U||show hosts|IP domain-name, lookup style, nameservers, and host table",
+    "U||show inventory|Show the physical inventory",
+    "U||show ipv6|IPv6 information",
+    "U||show lldp|LLDP information",
+    "U||show logging|Show the contents of logging buffers",
+    "U||show ntp|Network time protocol",
+    "U|S|show port-security|Show secure port information",
+    "U||show privilege|Show current privilege level",
+    "U||show processes|Active process statistics",
+    "U||show protocols|Active network routing protocols",
+    "U||show sessions|Information about Telnet connections",
+    "U||show spanning-tree|Spanning tree topology",
+    "U||show ssh|Status of SSH server connections",
+    "U||show standby|Hot standby protocol information",
+    "U||show tech-support|Show system information for Tech-Support",
+    "U||show terminal|Display terminal configuration parameters",
+    "U||show users|Display information about terminal lines",
+    "U|S|show vtp|VTP information",
+    "U||show ip access-lists|List IP access lists",
+    "U||show ip bgp|BGP information",
+    "U||show ip dhcp|Show items in the DHCP database",
+    "U||show ip eigrp|IP-EIGRP show commands",
+    "U||show ip nat|IP NAT information",
+    "U||show ip ospf|OSPF information",
+    "U||show ip protocols|IP routing protocol process parameters and statistics",
+    "U||show ip rip|IP RIP show commands",
+    "U||show ip ssh|Information on SSH",
+    "C||aaa|Authentication, Authorization and Accounting.",
+    "C||access-list|Add an access list entry",
+    "C||alias|Create command alias",
+    "C||archive|Archive the configuration",
+    "C||boot|Modify system boot parameters",
+    "C||clock|Configure time-of-day clock",
+    "C|R|config-register|Define the configuration register",
+    "C||crypto|Encryption module",
+    "C||default|Set a command to its defaults",
+    "C|S|errdisable|Error disable",
+    "C||file|Adjust file system parameters",
+    "C||ipv6|Global IPv6 configuration commands",
+    "C||key|Key management",
+    "C||logging|Modify message logging facilities",
+    "C||login|Enable secure login checking",
+    "C|S|mac|Global MAC configuration subcommands",
+    "C||ntp|Configure NTP",
+    "C||privilege|Command privilege parameters",
+    "C||router|Enable a routing process",
+    "C||snmp-server|Modify SNMP engine parameters",
+    "C||username|Establish User Name Authentication",
+    "C|S|vtp|Configure global VTP state",
+    "C||ip access-list|Named access list",
+    "C||ip dhcp|Configure DHCP server and relay parameters",
+    "C||ip ftp|FTP configuration commands",
+    "C||ip host|Add an entry to the ip hostname table",
+    "C||ip name-server|Specify address of name server to use",
+    "C|R|ip nat|NAT configuration commands",
+    "C||ip routing|Enable IP routing",
+    "C||ip scp|Scp commands",
+    "C||ip ssh|Configure ssh options",
+    "C||ip tftp|tftp configuration commands",
+    "I||bandwidth|Set bandwidth informational parameter",
+    "I||cdp|CDP interface subcommands",
+    "I||channel-group|Etherchannel/port bundling configuration",
+    "I||delay|Specify interface throughput delay",
+    "I||ipv6|IPv6 interface subcommands",
+    "I||keepalive|Enable keepalive",
+    "I||load-interval|Specify interval for load calculation for an interface",
+    "I||mac-address|Manually set interface MAC address",
+    "I||mtu|Set the interface Maximum Transmission Unit (MTU)",
+    "I|R|standby|HSRP interface configuration commands",
+    "I|S|spanning-tree|Spanning Tree Subsystem",
+    "I|S|storm-control|storm configuration",
+    "I|S|mdix|Set Media Dependent Interface with Crossover",
+    "I||ip access-group|Specify access control for packets",
+    "I|R|ip admission|Apply Network Admission Control",
+    "I||ip helper-address|Specify a destination address for UDP broadcasts",
+    "I|R|ip nat|NAT interface commands",
+    "I|R|ip ospf|OSPF interface commands",
+    "I||ip proxy-arp|Enable proxy ARP",
+    "I||ip redirects|Enable sending ICMP Redirect messages",
+    "I||ip unreachables|Enable sending ICMP Unreachable messages",
+    "I|S|switchport block|Disable forwarding of unknown uni/multi cast addresses",
+    "I|S|switchport host|Set port host",
+    "I|S|switchport port-security|Security related command",
+    "I|S|switchport priority|Set appliance 802.1p priority",
+    "I|S|switchport protected|Configure an interface to be a protected port",
+    "I|S|switchport voice|Voice appliance attributes",
+    "I|S|switchport mode private-vlan|Set private-vlan mode",
+    "L||access-class|Filter connections based on an IP access list",
+    "L||history|Enable and control the command history function",
+    "L||length|Set number of lines on a screen",
+    "L||privilege|Change privilege level for line",
+    "L||motd-banner|Enable the display of the MOTD banner",
+};
+
+static int c_nosim(Session *s, char **v, int n, int neg)
+{
+    (void)v, (void)n, (void)neg;
+    out(s, "% netsim: this command is not simulated (yet).\n");
+    return 0;
+}
+
+Cmd *nosim_cmds(int *count)
+{
+    int n = (int)(sizeof NOSIM / sizeof *NOSIM);
+    Cmd *c = xcalloc((size_t)n * 2, sizeof *c);
+    int k = 0;
+    for (int i = 0; i < n; i++) {
+        char *spec = xstrdup(NOSIM[i]);
+        char *f[4] = { 0 };
+        char *p = spec;
+        for (int j = 0; j < 4; j++) {
+            f[j] = p;
+            p = strchr(p, '|');
+            if (!p)
+                break;
+            *p++ = '\0';
+        }
+        unsigned modes = f[0][0] == 'U' ? EXEC : f[0][0] == 'P' ? PRIV : f[0][0] == 'C' ? CONF
+                         : f[0][0] == 'I' ? IFS : MODE(M_LINE);
+        unsigned devs = f[1][0] == 'R' ? RTR : f[1][0] == 'S' ? SWI : 0;
+        /* help: empty for the words before the last */
+        Buf h = {0};
+        for (const char *w = f[2]; (w = strchr(w, ' ')); w++)
+            buf_adds(&h, "|");
+        buf_adds(&h, f[3]);
+        char *help = buf_take(&h);
+        c[k++] = (Cmd){ modes, devs, f[2], help, c_nosim, F_NO };
+        Buf syn = {0};
+        buf_printf(&syn, "%s LINE", f[2]);
+        Buf h2 = {0};
+        buf_printf(&h2, "%s|", help);
+        c[k++] = (Cmd){ modes, devs, buf_take(&syn), buf_take(&h2), c_nosim, F_NO | F_HIDDEN };
+        (void)spec;     /* the strings live as long as the program */
+    }
+    *count = k;
+    return c;
+}

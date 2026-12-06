@@ -1,0 +1,301 @@
+/*
+ * A PC: a Windows command prompt with what the CCNA uses on hosts:
+ * ipconfig, ping, tracert, arp, and netsh to set an address.
+ */
+#define _POSIX_C_SOURCE 200809L
+#include "cli.h"
+
+#include <ctype.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+static void dash_mac(const uint8_t *m, char *b)
+{
+    sprintf(b, "%02X-%02X-%02X-%02X-%02X-%02X", m[0], m[1], m[2], m[3], m[4], m[5]);
+}
+
+void pc_begin(Session *s)
+{
+    sess_out(s, "\nMicrosoft Windows [Version 10.0.19045.3803]\n(netsim)\n\n");
+    cli_prompt(s);
+}
+
+static void ipconfig(Session *s, int all)
+{
+    Device *d = s->dev;
+    Iface *f = &d->ifs[0];
+    out(s, "\nWindows IP Configuration\n\n");
+    if (all) {
+        outf(s, "   Host Name . . . . . . . . . . . . : %s\n", d->name);
+        out(s, "   Primary Dns Suffix  . . . . . . . : \n"
+               "   Node Type . . . . . . . . . . . . : Hybrid\n"
+               "   IP Routing Enabled. . . . . . . . : No\n"
+               "   WINS Proxy Enabled. . . . . . . . : No\n");
+    }
+    out(s, "\nEthernet adapter Ethernet0:\n\n");
+    if (!if_link_up(d, 0)) {
+        out(s, "   Media State . . . . . . . . . . . : Media disconnected\n"
+               "   Connection-specific DNS Suffix  . : \n");
+        if (all) {
+            char m[20];
+            dash_mac(f->mac, m);
+            out(s, "   Description . . . . . . . . . . . : Intel(R) 82574L Gigabit Network Connection\n");
+            outf(s, "   Physical Address. . . . . . . . . : %s\n", m);
+            out(s, "   DHCP Enabled. . . . . . . . . . . : No\n"
+                   "   Autoconfiguration Enabled . . . . : Yes\n");
+        }
+        out(s, "\n");
+        return;
+    }
+    out(s, "   Connection-specific DNS Suffix  . : \n");
+    char ip[16] = "", m[16] = "", gw[16] = "";
+    if (all) {
+        char mac[20];
+        dash_mac(f->mac, mac);
+        out(s, "   Description . . . . . . . . . . . : Intel(R) 82574L Gigabit Network Connection\n");
+        outf(s, "   Physical Address. . . . . . . . . : %s\n", mac);
+        out(s, "   DHCP Enabled. . . . . . . . . . . : No\n"
+               "   Autoconfiguration Enabled . . . . : Yes\n");
+    }
+    if (f->ip_set) {
+        ip_str(f->ip, ip);
+        ip_str(f->mask, m);
+        outf(s, "   IPv4 Address. . . . . . . . . . . : %s%s\n", ip, all ? "(Preferred) " : "");
+        outf(s, "   Subnet Mask . . . . . . . . . . . : %s\n", m);
+    } else {
+        /* no address: Windows gives itself one */
+        uint8_t *x = f->mac;
+        outf(s, "   Autoconfiguration IPv4 Address. . : 169.254.%d.%d%s\n", x[4], x[5] ? x[5] : 1,
+             all ? "(Preferred) " : "");
+        out(s, "   Subnet Mask . . . . . . . . . . . : 255.255.0.0\n");
+    }
+    if (d->default_gw)
+        ip_str(d->default_gw, gw);
+    outf(s, "   Default Gateway . . . . . . . . . : %s\n", gw);
+    if (all) {
+        outf(s, "   DNS Servers . . . . . . . . . . . : %s\n", d->pc_dns ? d->pc_dns : "");
+        out(s, "   NetBIOS over Tcpip. . . . . . . . : Enabled\n");
+    }
+    out(s, "\n");
+}
+
+static void ping(Session *s, const char *target, int count)
+{
+    Device *d = s->dev;
+    uint32_t ip;
+    if (ip_parse(target, &ip) < 0) {
+        outf(s, "Ping request could not find host %s. Please check the name and try again.\n", target);
+        return;
+    }
+    char ipb[16];
+    ip_str(ip, ipb);
+    outf(s, "\nPinging %s with 32 bytes of data:\n", ipb);
+    int recv = 0, fail = 0;
+    char own[16];
+    ip_str(d->ifs[0].ip, own);
+    for (int i = 0; i < count; i++) {
+        if (!d->ifs[0].ip_set || !if_link_up(d, 0)) {
+            out(s, "PING: transmit failed. General failure. \n");
+            fail++;
+            continue;
+        }
+        int ifidx, code;
+        uint32_t nh;
+        if (route_lookup(d, ip, &ifidx, &nh, &code) < 0) {
+            out(s, "PING: transmit failed. General failure. \n");
+            fail++;
+            continue;
+        }
+        PingResult r;
+        net_ping(d, ip, 0, &r);
+        if (r.ok) {
+            outf(s, "Reply from %s: bytes=32 time<1ms TTL=%d\n", ipb, r.ttl);
+            recv++;
+        } else if (r.unreachable) {
+            char f[16];
+            ip_str(r.from, f);
+            outf(s, "Reply from %s: Destination host unreachable.\n", f);
+            recv++;
+        } else if (r.src_arp_fail) {
+            outf(s, "Reply from %s: Destination host unreachable.\n", own);
+            recv++;
+        } else {
+            out(s, "Request timed out.\n");
+        }
+    }
+    outf(s, "\nPing statistics for %s:\n", ipb);
+    int sent = count;
+    outf(s, "    Packets: Sent = %d, Received = %d, Lost = %d (%d%% loss),\n", sent, recv, sent - recv,
+         (sent - recv) * 100 / sent);
+    if (recv && !fail)
+        out(s, "Approximate round trip times in milli-seconds:\n    Minimum = 0ms, Maximum = 0ms, Average = 0ms\n");
+}
+
+static void tracert(Session *s, const char *target)
+{
+    Device *d = s->dev;
+    uint32_t ip;
+    if (ip_parse(target, &ip) < 0) {
+        outf(s, "Unable to resolve target system name %s.\n", target);
+        return;
+    }
+    char ipb[16];
+    ip_str(ip, ipb);
+    if (!d->ifs[0].ip_set || !if_link_up(d, 0)) {
+        out(s, "Unable to contact IP driver. General failure.\n");
+        return;
+    }
+    outf(s, "\nTracing route to %s over a maximum of 30 hops\n\n", ipb);
+    PingResult r;
+    net_trace(d, ip, &r);
+    for (int h = 0; h < 30; h++) {
+        int last = h == r.hops - 1;
+        Buf b = {0};
+        buf_printf(&b, "%3d  ", h + 1);
+        for (int p = 0; p < 3; p++)
+            buf_adds(&b, h < r.hops && (r.probes[h] >> p & 1) ? "  <1 ms  " : "     *   ");
+        if (h < r.hops && r.probes[h]) {
+            char hb[16];
+            ip_str(r.hop_ip[h], hb);
+            if (last && r.unreachable)
+                outf(s, "%3d  %s  reports: Destination host unreachable.\n", h + 1, hb);
+            else
+                outf(s, "%s %s \n", b.s, hb);
+        } else {
+            outf(s, "%s  Request timed out.\n", b.s);
+        }
+        buf_free(&b);
+        if (last && (r.ok || r.unreachable))
+            break;
+    }
+    out(s, "\nTrace complete.\n");
+}
+
+static void arp_a(Session *s)
+{
+    Device *d = s->dev;
+    if (!d->ifs[0].ip_set || !d->narp) {
+        out(s, "No ARP Entries Found.\n");
+        return;
+    }
+    char ip[16];
+    ip_str(d->ifs[0].ip, ip);
+    outf(s, "\nInterface: %s --- 0x4\n  Internet Address      Physical Address      Type\n", ip);
+    for (int i = 0; i < d->narp; i++) {
+        char a[16], m[20];
+        ip_str(d->arp[i].ip, a);
+        dash_mac(d->arp[i].mac, m);
+        for (char *p = m; *p; p++)
+            *p = (char)tolower((unsigned char)*p);
+        outf(s, "  %-21s %-21s %-10s\n", a, m, "dynamic");
+    }
+    uint32_t bc = d->ifs[0].ip | ~d->ifs[0].mask;
+    ip_str(bc, ip);
+    outf(s, "  %-21s %-21s %-10s\n", ip, "ff-ff-ff-ff-ff-ff", "static");
+}
+
+/* netsh interface ipv4 set address name="Ethernet0" static IP MASK [GW] */
+static void netsh(Session *s, char **t, int n)
+{
+    Device *d = s->dev;
+    int st = -1;
+    for (int i = 0; i < n; i++) {
+        if (!strcasecmp(t[i], "static"))
+            st = i;
+        if (!strcasecmp(t[i], "dhcp")) {
+            out(s, "DHCP is not available in this lab: set a static address.\n\n");
+            return;
+        }
+    }
+    if (st < 0 || st + 2 >= n) {
+        out(s, "The syntax supplied for this command is not valid. Check help for the correct syntax.\n\n"
+               "Usage: set address name=<string> source=static address=<IP address> mask=<IP mask> gateway=<IP address>\n"
+               "   or: netsh interface ipv4 set address \"Ethernet0\" static <IP address> <mask> [<gateway>]\n\n");
+        return;
+    }
+    uint32_t ip, mask, gw = 0;
+    if (ip_parse(t[st + 1], &ip) < 0 || ip_parse(t[st + 2], &mask) < 0 || !mask_valid(mask) ||
+        (st + 3 < n && ip_parse(t[st + 3], &gw) < 0)) {
+        out(s, "The parameter is incorrect.\n\n");
+        return;
+    }
+    d->ifs[0].ip = ip;
+    d->ifs[0].mask = mask;
+    d->ifs[0].ip_set = 1;
+    d->default_gw = gw;
+    d->narp = 0;
+    lab_changed();
+    out(s, "\n");
+}
+
+void pc_run_line(Session *s, const char *line)
+{
+    char copy[512];
+    snprintf(copy, sizeof copy, "%s", line);
+    char *t[32];
+    int n = 0;
+    char *save;
+    for (char *w = strtok_r(copy, " \t", &save); w && n < 32; w = strtok_r(NULL, " \t", &save))
+        t[n++] = w;
+    if (!n)
+        return;
+    if (!strcasecmp(t[0], "ipconfig")) {
+        if (n > 1 && !strcasecmp(t[1], "/all"))
+            ipconfig(s, 1);
+        else if (n > 1 && (!strcasecmp(t[1], "/release") || !strcasecmp(t[1], "/renew")))
+            out(s, "\nWindows IP Configuration\n\nThe operation failed as no adapter is in the state permissible for this operation.\n");
+        else
+            ipconfig(s, 0);
+    } else if (!strcasecmp(t[0], "ping")) {
+        int count = 4;
+        const char *target = NULL;
+        for (int i = 1; i < n; i++) {
+            if (!strcasecmp(t[i], "-n") && i + 1 < n)
+                count = atoi(t[++i]);
+            else if (!strcasecmp(t[i], "-t"))
+                count = 4;
+            else
+                target = t[i];
+        }
+        if (!target) {
+            out(s, "\nUsage: ping [-t] [-n count] target_name\n\n");
+            return;
+        }
+        ping(s, target, count < 1 ? 1 : count > 100 ? 100 : count);
+    } else if (!strcasecmp(t[0], "tracert")) {
+        if (n < 2)
+            out(s, "\nUsage: tracert target_name\n\n");
+        else
+            tracert(s, t[n - 1]);
+    } else if (!strcasecmp(t[0], "arp")) {
+        if (n > 1 && (!strcasecmp(t[1], "-a") || !strcasecmp(t[1], "-g")))
+            arp_a(s);
+        else if (n > 1 && !strcasecmp(t[1], "-d")) {
+            s->dev->narp = 0;
+        } else
+            out(s, "\nDisplays and modifies the IP-to-Physical address translation tables used by\n"
+                   "address resolution protocol (ARP).\n\nARP -a [inet_addr]\nARP -d inet_addr\n\n");
+    } else if (!strcasecmp(t[0], "netsh")) {
+        netsh(s, t, n);
+    } else if (!strcasecmp(t[0], "hostname")) {
+        outf(s, "%s\n", s->dev->name);
+    } else if (!strcasecmp(t[0], "cls")) {
+        sess_out(s, "\033[H\033[2J");
+    } else if (!strcasecmp(t[0], "exit")) {
+        if (!s->script)
+            s->closing = 1;
+    } else if (!strcasecmp(t[0], "help")) {
+        out(s, "ARP            Displays and modifies the IP-to-Physical address translation tables.\n"
+               "CLS            Clears the screen.\n"
+               "EXIT           Quits the command prompt.\n"
+               "HOSTNAME       Prints the name of this computer.\n"
+               "IPCONFIG       Displays the IP configuration (/all for more).\n"
+               "NETSH          Sets the address: netsh interface ipv4 set address \"Ethernet0\" static IP MASK [GATEWAY]\n"
+               "PING           Sends echo requests (-n count).\n"
+               "TRACERT        Traces the route to a host.\n");
+    } else {
+        outf(s, "'%s' is not recognized as an internal or external command,\noperable program or batch file.\n", t[0]);
+    }
+    out(s, "\n");
+}

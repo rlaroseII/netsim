@@ -1,0 +1,510 @@
+"""netsim's tests: the IOS behaviour a CCNA student meets, checked against
+what IOS documents and prints. Run: python3 tests/test_netsim.py"""
+import os, subprocess, sys, tempfile, time, unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from con import Console, clean
+
+NETSIM = os.path.join(HERE, '..', 'netsim')
+TMP = tempfile.mkdtemp(prefix='netsim-test-')
+ENV = dict(os.environ, NETSIM_SOCKET=os.path.join(TMP, 'sock'), XDG_STATE_HOME=os.path.join(TMP, 'state'))
+
+
+def ns(*args, input=None):
+    r = subprocess.run([NETSIM, *args], env=ENV, input=input, capture_output=True, text=True, timeout=20)
+    return r.stdout + r.stderr
+
+
+def lab(text):
+    path = os.path.join(TMP, 'lab%d.lab' % time.time_ns())
+    with open(path, 'w') as f:
+        f.write(text)
+    out = ns('load', path)
+    assert out.startswith('OK'), out
+    return path
+
+
+def ex(dev, *lines):
+    return ns('exec', dev, *lines)
+
+
+TWO_PCS = """lab two
+device R1 router at 16 0
+device SW1 switch at 15 7
+device PC1 pc at 0 14 ip 192.168.1.10/24 gw 192.168.1.1
+device PC2 pc at 30 14 ip 192.168.1.20/24 gw 192.168.1.1
+link R1 Gi0/0 SW1 Gi0/1
+link SW1 Fa0/1 PC1 eth0
+link SW1 Fa0/2 PC2 eth0
+"""
+
+R1_UP = """config R1
+hostname R1
+interface GigabitEthernet0/0
+ ip address 192.168.1.1 255.255.255.0
+ no shutdown
+end
+"""
+
+ROAS = """lab roas
+device R1 router at 22 0
+device SW1 switch at 10 7
+device SW2 switch at 34 7
+device PC1 pc at 0 14 ip 192.168.10.10/24 gw 192.168.10.1
+device PC2 pc at 18 14 ip 192.168.20.10/24 gw 192.168.20.1
+device PC3 pc at 30 14 ip 192.168.10.11/24 gw 192.168.10.1
+link R1 Gi0/0 SW1 Gi0/1
+link SW1 Gi0/2 SW2 Gi0/2
+link SW1 Fa0/1 PC1 eth0
+link SW1 Fa0/2 PC2 eth0
+link SW2 Fa0/1 PC3 eth0
+config R1
+hostname R1
+interface GigabitEthernet0/0
+ no shutdown
+interface GigabitEthernet0/0.10
+ encapsulation dot1Q 10
+ ip address 192.168.10.1 255.255.255.0
+interface GigabitEthernet0/0.20
+ encapsulation dot1Q 20
+ ip address 192.168.20.1 255.255.255.0
+end
+config SW1
+hostname SW1
+vlan 10
+vlan 20
+interface FastEthernet0/1
+ switchport mode access
+ switchport access vlan 10
+interface FastEthernet0/2
+ switchport mode access
+ switchport access vlan 20
+interface GigabitEthernet0/1
+ switchport mode trunk
+interface GigabitEthernet0/2
+ switchport mode trunk
+end
+config SW2
+hostname SW2
+vlan 10
+interface FastEthernet0/1
+ switchport mode access
+ switchport access vlan 10
+interface GigabitEthernet0/2
+ switchport mode trunk
+end
+"""
+
+
+def setUpModule():
+    out = ns('start')
+    assert 'not' not in out, out
+
+
+def tearDownModule():
+    ns('stop')
+
+
+class Parser(unittest.TestCase):
+    """What IOS says when a line is wrong, and abbreviations."""
+
+    @classmethod
+    def setUpClass(cls):
+        lab(TWO_PCS)
+
+    def test_caret_under_first_bad_character(self):
+        # "itnerface": "i" can start a command here, "it" cannot (IOS puts
+        # the caret under the t)
+        out = ex('R1', 'configure terminal', 'itnerface gi0/0')
+        self.assertIn(' ^\n% Invalid input detected at \'^\' marker.\n\n', out)
+        line = out.split('\n')
+        caret = [l for l in line if l.strip() == '^'][0]
+        self.assertEqual(caret.index('^'), 1)
+
+    def test_caret_on_a_later_word(self):
+        out = ex('R1', 'show ip itnerface brief')
+        caret = [l for l in out.split('\n') if l.strip() == '^'][0]
+        self.assertEqual(caret.index('^'), len('show ip i'))
+
+    def test_incomplete(self):
+        self.assertEqual(ex('R1', 'configure terminal', 'interface'),
+                         'Enter configuration commands, one per line.  End with CNTL/Z.\n% Incomplete command.\n\n')
+
+    def test_ambiguous(self):
+        self.assertEqual(ex('R1', 's'), '% Ambiguous command:  "s"\n')
+        self.assertEqual(ex('R1', 'co'), '% Ambiguous command:  "co"\n')
+
+    def test_abbreviations(self):
+        out = ex('R1', 'sh ip int br')
+        self.assertIn('Interface                  IP-Address      OK? Method Status                Protocol', out)
+        out = ex('R1', 'conf t', 'int g0/1', 'desc to nowhere', 'do sh run int g0/1')
+        self.assertIn(' description to nowhere\n', out)
+
+    def test_unknown_word_is_a_host(self):
+        out = ex('R1', 'foo')
+        self.assertEqual(out, 'Translating "foo"...domain server (255.255.255.255)\n'
+                              '% Unknown command or computer name, or unable to find computer address\n')
+        out = ex('R1', 'conf t', 'no ip domain-lookup', 'end', 'foo')
+        self.assertIn('Translating "foo"\n% Unknown command', out)
+        ex('R1', 'conf t', 'ip domain-lookup', 'end')
+
+    def test_global_command_from_a_submode(self):
+        out = ex('R1', 'conf t', 'int g0/2', 'hostname R9', 'do show run | i hostname')
+        out = ex('R1', 'show running-config')
+        self.assertIn('hostname R9\n', out)
+        ex('R1', 'conf t', 'hostname R1')
+
+    def test_no_forms(self):
+        ex('R1', 'conf t', 'int g0/2', 'description x', 'no description')
+        self.assertNotIn('description', ex('R1', 'show running-config interface g0/2'))
+
+
+class Interfaces(unittest.TestCase):
+
+    def setUp(self):
+        lab(TWO_PCS + R1_UP)
+
+    def test_brief(self):
+        out = ex('R1', 'show ip interface brief')
+        self.assertIn('GigabitEthernet0/0         192.168.1.1     YES NVRAM  up                    up      \n', out)
+        self.assertIn('GigabitEthernet0/1         unassigned      YES unset  administratively down down    \n', out)
+        out = ex('SW1', 'show ip interface brief').split('\n')
+        self.assertTrue(out[0].startswith('Interface              IP-Address'))
+        self.assertTrue(out[1].startswith('Vlan1 '))
+
+    def test_address_errors(self):
+        out = ex('R1', 'conf t', 'int g0/1', 'ip address 192.168.1.5 255.255.255.0')
+        self.assertIn('% 192.168.1.0 overlaps with GigabitEthernet0/0\n', out)
+        out = ex('R1', 'conf t', 'int g0/1', 'ip address 10.0.0.0 255.255.255.0')
+        self.assertIn('Bad mask /24 for address 10.0.0.0\n', out)
+        out = ex('R1', 'conf t', 'int g0/1', 'ip address 10.0.0.1 255.0.255.0')
+        self.assertIn('Bad mask 0xFF00FF00 for address 10.0.0.1\n', out)
+
+    def test_subinterface_needs_encapsulation(self):
+        out = ex('R1', 'conf t', 'int g0/1.5', 'ip address 10.5.5.1 255.255.255.0')
+        self.assertIn('% Configuring IP routing on a LAN subinterface is only allowed if that subinterface '
+                      'is already configured as part of an IEEE 802.10, IEEE 802.1Q, or ISL vLAN.', out)
+
+    def test_switchport_on_a_router_is_invalid(self):
+        out = ex('R1', 'conf t', 'int g0/1', 'switchport mode access')
+        self.assertIn("% Invalid input detected at '^' marker.", out)
+
+
+class Ping(unittest.TestCase):
+
+    def setUp(self):
+        lab(TWO_PCS + R1_UP)
+
+    def test_first_ping_waits_for_arp(self):
+        out = ex('R1', 'ping 192.168.1.10')
+        self.assertIn('Sending 5, 100-byte ICMP Echos to 192.168.1.10, timeout is 2 seconds:\n.!!!!\n', out)
+        self.assertIn('Success rate is 80 percent (4/5)', out)
+        out = ex('R1', 'ping 192.168.1.10')
+        self.assertIn('!!!!!\nSuccess rate is 100 percent (5/5)', out)
+
+    def test_nobody_there(self):
+        out = ex('R1', 'ping 192.168.1.99')
+        self.assertIn('.....\nSuccess rate is 0 percent (0/5)\n', out)
+
+    def test_pc_ping(self):
+        out = ex('PC1', 'ping 192.168.1.20')
+        self.assertIn('Reply from 192.168.1.20: bytes=32 time<1ms TTL=128', out)
+        self.assertIn('Packets: Sent = 4, Received = 4, Lost = 0 (0% loss),', out)
+
+    def test_pc_without_gateway_route(self):
+        ex('PC1', 'netsh interface ipv4 set address "Ethernet0" static 192.168.1.10 255.255.255.0')
+        out = ex('PC1', 'ping 10.1.1.1')
+        self.assertIn('PING: transmit failed. General failure.', out)
+
+    def test_router_says_unreachable(self):
+        out = ex('PC1', 'ping 10.1.1.1')
+        self.assertIn('Reply from 192.168.1.1: Destination host unreachable.', out)
+
+    def test_shutdown_breaks_it(self):
+        ex('R1', 'conf t', 'int g0/0', 'shutdown')
+        out = ex('PC1', 'ping 192.168.1.1')
+        self.assertIn('Reply from 192.168.1.10: Destination host unreachable.', out)
+
+
+class Vlans(unittest.TestCase):
+
+    def setUp(self):
+        lab(ROAS)
+
+    def test_inter_vlan(self):
+        out = ex('PC1', 'ping 192.168.20.10')
+        self.assertIn('Reply from 192.168.20.10: bytes=32 time<1ms TTL=127', out)
+        out = ex('PC1', 'ping 192.168.10.11')
+        self.assertIn('TTL=128', out)
+
+    def test_access_vlan_created(self):
+        out = ex('SW1', 'conf t', 'int fa0/5', 'switchport access vlan 30')
+        self.assertIn('% Access VLAN does not exist. Creating vlan 30\n', out)
+        self.assertIn('30   VLAN0030                         active    Fa0/5', ex('SW1', 'show vlan brief'))
+
+    def test_wrong_vlan_cuts_off(self):
+        ex('SW2', 'conf t', 'int fa0/1', 'switchport access vlan 20')
+        out = ex('PC3', 'ping 192.168.10.10')
+        self.assertNotIn('bytes=32', out)
+
+    def test_allowed_list_cuts_off(self):
+        ex('SW1', 'conf t', 'int g0/2', 'switchport trunk allowed vlan 1,20')
+        self.assertNotIn('bytes=32', ex('PC3', 'ping 192.168.10.10'))
+        ex('SW1', 'conf t', 'int g0/2', 'switchport trunk allowed vlan add 10')
+        self.assertIn('bytes=32', ex('PC3', 'ping 192.168.10.10'))
+
+    def test_trunk_show(self):
+        out = ex('SW1', 'show interfaces trunk')
+        self.assertIn('Gi0/2       on               802.1q         trunking      1\n', out)
+        self.assertIn('Gi0/2       1,10,20\n', out)
+
+    def test_vlans_are_not_in_the_config(self):
+        self.assertNotIn('\nvlan 10', ex('SW1', 'show running-config'))
+
+    def test_dtp(self):
+        def mode(a, b, nonego=False):
+            lab("""lab dtp
+device SW1 switch at 0 0
+device SW2 switch at 20 0
+link SW1 Gi0/1 SW2 Gi0/1
+config SW1
+interface GigabitEthernet0/1
+ switchport mode %s
+%s
+end
+config SW2
+interface GigabitEthernet0/1
+ switchport mode %s
+end
+""" % (a, ' switchport nonegotiate' if nonego else '', b))
+            out = ex('SW2', 'show interfaces g0/1 switchport')
+            return [l for l in out.split('\n') if l.startswith('Operational Mode')][0].split(': ')[1]
+        self.assertEqual(mode('dynamic auto', 'dynamic auto'), 'static access')
+        self.assertEqual(mode('dynamic auto', 'dynamic desirable'), 'trunk')
+        self.assertEqual(mode('trunk', 'dynamic auto'), 'trunk')
+        self.assertEqual(mode('trunk', 'dynamic desirable', True), 'static access')
+        self.assertEqual(mode('access', 'dynamic desirable'), 'static access')
+
+
+class Routing(unittest.TestCase):
+
+    def setUp(self):
+        lab("""lab two-routers
+device R1 router at 0 0
+device R2 router at 20 0
+device PC1 pc at 0 8 ip 10.1.1.10/24 gw 10.1.1.1
+device PC2 pc at 20 8 ip 10.2.2.10/24 gw 10.2.2.1
+link R1 Gi0/0 R2 Gi0/0
+link R1 Gi0/1 PC1 eth0
+link R2 Gi0/1 PC2 eth0
+config R1
+hostname R1
+interface GigabitEthernet0/0
+ ip address 10.0.12.1 255.255.255.252
+ no shutdown
+interface GigabitEthernet0/1
+ ip address 10.1.1.1 255.255.255.0
+ no shutdown
+end
+config R2
+hostname R2
+interface GigabitEthernet0/0
+ ip address 10.0.12.2 255.255.255.252
+ no shutdown
+interface GigabitEthernet0/1
+ ip address 10.2.2.1 255.255.255.0
+ no shutdown
+end
+""")
+
+    def test_needs_routes_both_ways(self):
+        self.assertNotIn('bytes=32', ex('PC1', 'ping 10.2.2.10'))
+        ex('R1', 'conf t', 'ip route 10.2.2.0 255.255.255.0 10.0.12.2')
+        self.assertNotIn('bytes=32', ex('PC1', 'ping 10.2.2.10'))
+        ex('R2', 'conf t', 'ip route 0.0.0.0 0.0.0.0 10.0.12.1')
+        self.assertIn('Reply from 10.2.2.10: bytes=32 time<1ms TTL=126', ex('PC1', 'ping 10.2.2.10'))
+
+    def test_route_table(self):
+        ex('R1', 'conf t', 'ip route 10.2.2.0 255.255.255.0 10.0.12.2', 'ip route 0.0.0.0 0.0.0.0 10.0.12.2')
+        out = ex('R1', 'show ip route')
+        self.assertIn('Gateway of last resort is 10.0.12.2 to network 0.0.0.0\n\n'
+                      'S*    0.0.0.0/0 [1/0] via 10.0.12.2\n'
+                      '      10.0.0.0/8 is variably subnetted, 5 subnets, 3 masks\n'
+                      'C        10.0.12.0/30 is directly connected, GigabitEthernet0/0\n'
+                      'L        10.0.12.1/32 is directly connected, GigabitEthernet0/0\n'
+                      'C        10.1.1.0/24 is directly connected, GigabitEthernet0/1\n'
+                      'L        10.1.1.1/32 is directly connected, GigabitEthernet0/1\n'
+                      'S        10.2.2.0/24 [1/0] via 10.0.12.2\n', out)
+
+    def test_route_errors(self):
+        out = ex('R1', 'conf t', 'ip route 10.2.2.1 255.255.255.0 10.0.12.2')
+        self.assertIn('%Inconsistent address and mask\n', out)
+        out = ex('R1', 'conf t', 'ip route 10.2.2.0 255.255.255.0 10.0.12.1')
+        self.assertIn("%Invalid next hop address (it's this router)\n", out)
+
+    def test_floating_static(self):
+        ex('R1', 'conf t', 'ip route 10.2.2.0 255.255.255.0 10.0.12.2 200', 'ip route 10.2.2.0 255.255.255.0 10.1.1.99')
+        out = ex('R1', 'show ip route static')
+        self.assertIn('S        10.2.2.0/24 [1/0] via 10.1.1.99', out)
+        self.assertNotIn('[200/0]', out)
+
+    def test_traceroute(self):
+        ex('R1', 'conf t', 'ip route 10.2.2.0 255.255.255.0 10.0.12.2')
+        ex('R2', 'conf t', 'ip route 10.1.1.0 255.255.255.0 10.0.12.1')
+        ex('PC1', 'ping 10.2.2.10')
+        out = ex('PC1', 'tracert 10.2.2.10')
+        self.assertIn('10.1.1.1', out)
+        self.assertIn('10.0.12.2', out)
+        self.assertIn('10.2.2.10', out)
+        self.assertIn('Trace complete.', out)
+
+
+class Config(unittest.TestCase):
+
+    def setUp(self):
+        lab(TWO_PCS + R1_UP)
+
+    def test_save_and_reload(self):
+        out = ex('R1', 'copy running-config startup-config')
+        self.assertEqual(out, 'Building configuration...\n[OK]\n')
+        ex('R1', 'conf t', 'hostname CHANGED')
+        ex('R1', 'reload')
+        out = ex('R1', 'show running-config')
+        self.assertIn('hostname R1\n', out)
+        self.assertIn(' ip address 192.168.1.1 255.255.255.0\n', out)
+
+    def test_config_round_trip(self):
+        ex('R1', 'conf t', 'banner motd #Authorized access only#', 'enable secret class',
+           'line con 0', 'password cisco', 'login', 'logging synchronous', 'exec-timeout 0 0',
+           'ip route 10.0.0.0 255.0.0.0 192.168.1.254', 'service password-encryption')
+        first = ex('R1', 'show running-config')
+        self.assertIn('banner motd ^CAuthorized access only^C\n', first)
+        self.assertIn(' password 7 ', first)
+        self.assertIn('enable secret 5 $1$', first)
+        ex('R1', 'write memory')
+        ex('R1', 'reload')
+        self.assertEqual(ex('R1', 'show running-config'), first)
+
+    def test_erase(self):
+        ex('R1', 'write')
+        out = ex('R1', 'erase startup-config')
+        self.assertIn('[OK]\nErase of nvram: complete\n', out)
+        self.assertEqual(ex('R1', 'show startup-config'), 'startup-config is not present\n')
+
+    def test_vlans_survive_erase(self):
+        ex('SW1', 'conf t', 'vlan 50', 'name KEEP')
+        ex('SW1', 'erase startup-config')
+        ex('SW1', 'reload')
+        self.assertIn('50   KEEP', ex('SW1', 'show vlan brief'))
+        ex('SW1', 'delete flash:vlan.dat')
+        ex('SW1', 'reload')
+        self.assertNotIn('KEEP', ex('SW1', 'show vlan brief'))
+
+
+class Consoles(unittest.TestCase):
+    """What a student sees on the console."""
+
+    def setUp(self):
+        lab(TWO_PCS + R1_UP)
+        self.c = Console(NETSIM, 'R1', ENV)
+
+    def tearDown(self):
+        self.c.close()
+
+    def test_help(self):
+        c = self.c
+        c.line('')
+        c.line('enable')
+        out = clean(c.send('show ip ?'))
+        self.assertRegex(out, r'\n  interface +IP interface status and configuration\n')
+        self.assertRegex(out, r'\n  route +IP routing table\n')
+        out = clean(c.send('\x15sh?'))
+        self.assertIn('sh?\nshow\n\nR1#sh', out)
+
+    def test_ambiguous_help(self):
+        c = self.c
+        c.line('')
+        c.line('en')
+        c.line('conf t')
+        c.line('int g0/1')
+        out = clean(c.send('ip ad ?'))
+        self.assertIn('% Ambiguous command:  "ip ad "', out)
+
+    def test_tab(self):
+        c = self.c
+        c.line('')
+        out = c.send('en\t')
+        self.assertTrue(out.endswith('able '), repr(out))
+
+    def test_enable_secret(self):
+        ex('R1', 'conf t', 'enable secret class')
+        c = self.c
+        c.line('')
+        self.assertIn('Password:', clean(c.line('enable')))
+        c.line('wrong')
+        c.line('wrong')
+        self.assertIn('% Bad secrets', clean(c.line('wrong')))
+        c.line('enable')
+        self.assertIn('R1#', clean(c.line('class')))
+
+    def test_line_password(self):
+        ex('R1', 'conf t', 'line con 0', 'password cisco', 'login')
+        self.c.close()
+        c = self.c = Console(NETSIM, 'R1', ENV)
+        out = clean(c.line(''))
+        self.assertIn('User Access Verification\n\nPassword:', out)
+        self.assertIn('R1>', clean(c.line('cisco')))
+
+    def test_link_messages(self):
+        c = self.c
+        c.line('')
+        c.line('en')
+        c.line('conf t')
+        c.line('int g0/0')
+        out = clean(c.line('shutdown', 2.0))
+        self.assertIn('%LINK-5-CHANGED: Interface GigabitEthernet0/0, changed state to administratively down', out)
+        self.assertIn('%LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet0/0, changed state to down', out)
+        out = clean(c.line('no shutdown', 2.5))
+        self.assertIn('%LINK-3-UPDOWN: Interface GigabitEthernet0/0, changed state to up', out)
+        out = clean(c.send('\x1a', 1.0))
+        self.assertIn('%SYS-5-CONFIG_I: Configured from console by console', out)
+
+    def test_more(self):
+        c = self.c
+        c.line('')
+        c.line('en')
+        out = c.line('show running-config')
+        self.assertIn(' --More-- ', out)
+        out = c.send('q')
+        self.assertTrue(clean(out).rstrip().endswith('R1#'), out)
+
+    def test_reload_asks(self):
+        c = self.c
+        c.line('')
+        c.line('en')
+        c.line('conf t')
+        c.line('hostname X')
+        c.send('\x1a')
+        out = clean(c.line('reload'))
+        self.assertIn('System configuration has been modified. Save? [yes/no]:', out)
+        out = clean(c.line('no'))
+        self.assertIn('Proceed with reload? [confirm]', out)
+        out = clean(c.line('', 0.5))
+        self.assertIn('Would you like to enter the initial configuration dialog? [yes/no]:', out)
+        out = clean(c.line('no'))
+        self.assertIn('Press RETURN to get started!', out)
+
+
+class Diagram(unittest.TestCase):
+
+    def test_draws(self):
+        lab(ROAS)
+        out = ns('diagram', '--no-color')
+        self.assertIn('| SW1 |', out)
+        self.assertIn('Gi0/0', out)
+        self.assertIn('R1    Gi0/0.10 192.168.10.1/24', out)
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=1)

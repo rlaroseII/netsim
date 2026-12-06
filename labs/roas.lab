@@ -1,0 +1,53 @@
+lab router-on-a-stick
+device R1 router at 22 0
+device SW1 switch at 10 7
+device SW2 switch at 34 7
+device PC1 pc at 0 14 ip 192.168.10.10/24 gw 192.168.10.1
+device PC2 pc at 18 14 ip 192.168.20.10/24 gw 192.168.20.1
+device PC3 pc at 30 14 ip 192.168.10.11/24 gw 192.168.10.1
+device PC4 pc at 44 14 ip 192.168.20.11/24 gw 192.168.20.1
+link R1 Gi0/0 SW1 Gi0/1
+link SW1 Gi0/2 SW2 Gi0/2
+link SW1 Fa0/1 PC1 eth0
+link SW1 Fa0/2 PC2 eth0
+link SW2 Fa0/1 PC3 eth0
+link SW2 Fa0/2 PC4 eth0
+config R1
+hostname R1
+interface GigabitEthernet0/0
+ no shutdown
+interface GigabitEthernet0/0.10
+ encapsulation dot1Q 10
+ ip address 192.168.10.1 255.255.255.0
+interface GigabitEthernet0/0.20
+ encapsulation dot1Q 20
+ ip address 192.168.20.1 255.255.255.0
+end
+config SW1
+hostname SW1
+vlan 10
+ name SALES
+vlan 20
+ name ENG
+interface FastEthernet0/1
+ switchport mode access
+ switchport access vlan 10
+interface FastEthernet0/2
+ switchport mode access
+ switchport access vlan 20
+interface GigabitEthernet0/1
+ switchport mode trunk
+interface GigabitEthernet0/2
+ switchport mode trunk
+end
+config SW2
+hostname SW2
+vlan 10
+ name SALES
+vlan 20
+ name ENG
+interface FastEthernet0/1
+ switchport access vlan 10
+interface FastEthernet0/2
+ switchport access vlan 20
+end

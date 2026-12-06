@@ -1,0 +1,3 @@
+build/
+netsim
+tests/__pycache__/

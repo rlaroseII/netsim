@@ -1,0 +1,8 @@
+lab basic
+device R1 router at 16 0
+device SW1 switch at 15 7
+device PC1 pc at 0 14 ip 192.168.1.10/24 gw 192.168.1.1
+device PC2 pc at 30 14 ip 192.168.1.20/24 gw 192.168.1.1
+link R1 Gi0/0 SW1 Gi0/1
+link SW1 Fa0/1 PC1 eth0
+link SW1 Fa0/2 PC2 eth0
