@@ -248,6 +248,7 @@ typedef struct {
     int set;                /* shown in the config */
     int pw_enc;             /* the password was encrypted (type 7 from now on) */
     char access_class[32];  /* access-class N in */
+    int no_login;           /* no login: a vty logs in without asking */
 } Line;
 
 struct Device {
@@ -302,6 +303,15 @@ struct Device {
     int svc[16][2];
     int nsvc;
     int ssh_keys;           /* crypto key generate rsa: the modulus (0: none) */
+    int ssh_ver;            /* ip ssh version: 0 (1.99), 1, 2 */
+    struct {
+        char name[32];
+        char *secret;       /* a type 5 string */
+        char *password;     /* plain text (shown as 0, or 7 once encrypted) */
+        int pw_enc;
+        int priv;
+    } users[8];
+    int nusers;
     DhcpPool *pools;
     int npools;
     DhcpExcl *excl;
@@ -474,6 +484,19 @@ struct Session {
     int base;               /* where the command being parsed starts in the typed line */
     Buf cmdout;             /* a command's output, before paging */
     int prompt_len;
+    /* telnet and ssh: the sessions this one went through to get here */
+    struct {
+        Device *dev;
+        int mode, pc, logged_in;
+        uint32_t to;        /* the address it connected to */
+        int ssh;
+    } hop[4];
+    int depth;
+    Device *rdev;           /* a device whose login is being asked */
+    uint32_t pending_to, pending_from;
+    int pending_ssh;
+    char user[32];
+    uint32_t from;          /* this session's source address, on a vty */
 };
 
 void cli_begin(Session *s);                 /* the banner, the first prompt */
@@ -496,6 +519,10 @@ void lab_changed(void);             /* the config changed: save the state soon *
 
 /* show.c */
 int show_cmd(Session *s, char **tok, int ntok, const char *line);
+
+/* ssh.c */
+void remote_end(Session *s, const char *why);  /* leave the device this session went to */
+int pc_remote(Session *s, char **t, int n);    /* a PC's telnet/ssh: 1 handled */
 
 /* pc.c */
 void pc_begin(Session *s);

@@ -34,11 +34,32 @@ IOS's layouts. A command IOS has and netsim does not simulate says so.
   login, service password-encryption (type 7), banner motd, logging
   synchronous, exec-timeout, running and startup configs, copy, write,
   erase, reload (with the setup dialog when there is no startup-config).
-- **PCs**: a Windows command prompt: `ipconfig`, `ping`, `tracert`,
-  `arp -a`, `netsh ... set address`.
+- **OSPF** (one process): network statements and `ip ospf N area A`,
+  areas (O IA), router-id rules, passive interfaces, costs and reference
+  bandwidth, priorities and DR/BDR, timers, point-to-point, ECMP,
+  default-information originate (O*E2), the neighbor and interface shows,
+  adjacency logs.
+- **ACLs**: standard and extended, numbered and named, sequence numbers,
+  ports, `established`, ICMP types, hit counts, `ip access-group`,
+  `access-class` on vtys.
+- **NAT**: static, dynamic pools, PAT (overload), the translation table.
+- **DHCP**: server pools and exclusions, relay (`ip helper-address`),
+  router and PC clients.
+- **Spanning tree**: PVST+ and Rapid PVST+, root election, priorities and
+  root primary/secondary, portfast, BPDU guard and err-disable.
+  **EtherChannel**: LACP, PAgP and on. **Port security**: maximum,
+  sticky, violation modes.
+- **Remote access**: usernames, RSA keys, `ip ssh version`, `login local`,
+  `transport input`, telnet and ssh between devices (and from PCs), show
+  users, show ip ssh.
+- **PCs**: a Windows command prompt: `ipconfig` (and `/renew`,
+  `/release`), `ping`, `tracert`, `arp -a`, `netsh ... set address`,
+  `ssh`, `telnet`, `curl`.
 
-Not yet: dynamic routing (OSPF), STP, EtherChannel, ACLs, NAT, DHCP,
-IPv6, ssh/telnet between devices.
+Cables can be moved while a lab runs: `netsim unplug DEV PORT` and
+`netsim plug DEV PORT DEV PORT`.
+
+Not yet: IPv6, HSRP, NTP, syslog servers, SNMP, EIGRP, RIP, BGP.
 
 ## A lab file
 

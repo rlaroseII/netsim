@@ -337,6 +337,8 @@ void pc_run_line(Session *s, const char *line)
         t[n++] = w;
     if (!n)
         return;
+    if (pc_remote(s, t, n))
+        return;
     if (!strcasecmp(t[0], "ipconfig")) {
         if (n > 1 && !strcasecmp(t[1], "/all"))
             ipconfig(s, 1);

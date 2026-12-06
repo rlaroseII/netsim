@@ -82,8 +82,10 @@ static void line_text(Buf *b, const Device *d, const Line *l, const char *head, 
         buf_adds(b, " logging synchronous\n");
     if (l->login == 2)
         buf_adds(b, " login local\n");
-    else if (l->login == 1 || (vty_default_login && !l->set))
+    else if (l->login == 1 || (vty_default_login && !l->no_login))
         buf_adds(b, " login\n");
+    else if (vty_default_login)
+        buf_adds(b, " no login\n");
     if (vty_default_login && !(l->transport_ssh && l->transport_telnet)) {
         if (l->transport_ssh && !l->transport_telnet)
             buf_adds(b, " transport input ssh\n");
@@ -184,6 +186,7 @@ char *config_text(Device *d)
         buf_adds(&b, "!\n");
     }
     buf_adds(&b, "no aaa new-model\n");
+    users_config_text(&b, d);
     if (d->nexcl || d->npools || d->dhcp_service_off)
         buf_adds(&b, "!\n");
     dhcp_config_text(&b, d);

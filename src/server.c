@@ -306,6 +306,7 @@ static Session *session_new(int fd, Device *d, int script)
 
 static void session_free(Session *s)
 {
+    vty_forget_session(s);
     if (!s)
         return;
     for (int i = 0; i < s->nhist; i++)
@@ -368,10 +369,10 @@ static void run_exec(Client *c)
         size_t l = strlen(line);
         if (l && line[l - 1] == '\r')
             line[--l] = '\0';
-        if (s->pc) {
-            pc_run_line(s, line);
-        } else if (s->asking) {
+        if (s->asking) {
             cli_answer(s, line);
+        } else if (s->pc) {
+            pc_run_line(s, line);
         } else {
             cli_exec(s, line, 0);
         }

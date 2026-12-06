@@ -1060,6 +1060,110 @@ class PortSecurity(unittest.TestCase):
         self.assertRegex(ex('SW1', 'show port-security'), r'Fa0/1 +1 +1 +\d+ +Restrict')
 
 
+SSH_LAB = """lab ssh
+device R1 router at 0 0
+device R2 router at 20 0
+device PC1 pc at 0 8 ip 192.168.1.10/24 gw 192.168.1.1
+link R1 Gi0/0 R2 Gi0/0
+link R1 Gi0/1 PC1 eth0
+config R1
+hostname R1
+interface GigabitEthernet0/0
+ ip address 10.0.0.1 255.255.255.252
+ no shutdown
+interface GigabitEthernet0/1
+ ip address 192.168.1.1 255.255.255.0
+ no shutdown
+end
+config R2
+hostname R2
+ip route 0.0.0.0 0.0.0.0 10.0.0.1
+interface GigabitEthernet0/0
+ ip address 10.0.0.2 255.255.255.252
+ no shutdown
+end
+"""
+
+SSH_SETUP = ('conf t', 'ip domain name lab.local', 'crypto key generate rsa general-keys modulus 1024',
+             'username admin secret Cisco123', 'ip ssh version 2', 'line vty 0 4', 'login local',
+             'transport input ssh', 'end')
+
+
+class Remote(unittest.TestCase):
+
+    def setUp(self):
+        lab(SSH_LAB)
+
+    def test_telnet_needs_a_password(self):
+        out = ex('R1', 'telnet 10.0.0.2')
+        self.assertIn('Trying 10.0.0.2 ... Open', out)
+        self.assertIn('Password required, but none set', out)
+        self.assertIn('[Connection to 10.0.0.2 closed by foreign host]', out)
+
+    def test_telnet_password_and_back(self):
+        ex('R2', 'conf t', 'line vty 0 4', 'password cisco')
+        out = ex('R1', 'telnet 10.0.0.2', 'cisco', 'show users', 'enable', 'exit', 'show users')
+        self.assertIn('*  2 vty 0                idle                 00:00:00 10.0.0.1', out)
+        self.assertIn('% No password set', out)
+        self.assertIn('[Connection to 10.0.0.2 closed by foreign host]', out)
+        self.assertTrue(out.rstrip().split('\n')[-3].startswith('*  0 con 0'))
+
+    def test_bad_passwords(self):
+        ex('R2', 'conf t', 'line vty 0 4', 'password cisco')
+        out = ex('R1', 'telnet 10.0.0.2', 'a', 'b', 'c', 'show users')
+        self.assertIn('% Bad passwords', out)
+        self.assertIn('*  0 con 0', out)
+
+    def test_crypto_needs_hostname_and_domain(self):
+        self.assertIn('% Please define a hostname other than Router.',
+                      ex('R2', 'conf t', 'hostname Router', 'crypto key generate rsa'))
+        self.assertIn('% Please define a domain-name first.',
+                      ex('R2', 'conf t', 'hostname R2', 'crypto key generate rsa'))
+        out = ex('R2', 'conf t', 'ip domain name lab.local', 'crypto key generate rsa', '1024')
+        self.assertIn('The name for the keys will be: R2.lab.local', out)
+        self.assertIn('% Generating 1024 bit RSA keys, keys will be non-exportable...', out)
+        self.assertIn('SSH Enabled - version 1.99', ex('R2', 'show ip ssh'))
+
+    def test_ssh_version_2_needs_keys(self):
+        out = ex('R2', 'conf t', 'ip ssh version 2')
+        self.assertIn('Please create RSA keys to enable SSH (and of atleast 768 bits for SSH v2).', out)
+
+    def test_ssh_from_router_and_pc(self):
+        ex('R2', *SSH_SETUP)
+        self.assertIn('% Connection refused by remote host', ex('R1', 'telnet 10.0.0.2'))
+        out = ex('R1', 'ssh -l admin 10.0.0.2', 'Cisco123', 'show users', 'exit')
+        self.assertIn('admin      idle', out)
+        self.assertIn('[Connection to 10.0.0.2 closed by foreign host]', out)
+        out = ex('PC1', 'ssh admin@10.0.0.2', 'nope', 'Cisco123', 'show users', 'exit')
+        self.assertIn('Permission denied, please try again.', out)
+        self.assertIn('192.168.1.10', out)
+        self.assertIn('Connection to 10.0.0.2 closed.', out)
+        self.assertIn('% Authentication failed.', ex('R1', 'ssh -l admin 10.0.0.2', 'x', 'y', 'z'))
+        run = ex('R2', 'show running-config')
+        self.assertRegex(run, r'username admin secret 5 \$1\$\S+\n')
+        self.assertIn('ip ssh version 2\n', run)
+        self.assertIn('line vty 0 4\n login local\n transport input ssh\n', run)
+
+    def test_keys_survive_reload(self):
+        ex('R2', *SSH_SETUP)
+        ex('R2', 'write memory')
+        ex('R2', 'reload', '')
+        self.assertIn('SSH Enabled', ex('R2', 'show ip ssh'))
+
+    def test_access_class(self):
+        ex('R2', *SSH_SETUP)
+        ex('R2', 'conf t', 'access-list 10 permit host 10.0.0.1', 'line vty 0 4', 'access-class 10 in')
+        self.assertIn('admin', ex('R1', 'ssh -l admin 10.0.0.2', 'Cisco123', 'show users'))
+        out = ex('PC1', 'ssh admin@10.0.0.2')
+        self.assertIn('ssh: connect to host 10.0.0.2 port 22: Connection refused', out)
+
+    def test_privilege_15(self):
+        ex('R2', *SSH_SETUP)
+        ex('R2', 'conf t', 'username boss privilege 15 secret Boss1')
+        out = ex('R1', 'ssh -l boss 10.0.0.2', 'Boss1', 'show privilege')
+        self.assertIn('Current privilege level is 15', out)
+
+
 class Diagram(unittest.TestCase):
 
     def test_draws(self):

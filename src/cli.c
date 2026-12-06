@@ -1027,7 +1027,7 @@ static void redraw_tail(Session *s, int extra_blank)
 
 static int quiet_ask(int a)
 {
-    return a == ASK_PASSWORD_ENABLE || a == ASK_PASSWORD_LOGIN;
+    return a == ASK_PASSWORD_ENABLE || a == ASK_PASSWORD_LOGIN || a == ASK_VTY_PASS || a == ASK_SSH_PASS;
 }
 
 void cli_answer(Session *s, const char *answer);    /* cmds.c */
@@ -1242,6 +1242,7 @@ void cli_key(Session *s, unsigned char c)
     case 0x03:      /* ^C */
         if (s->asking) {
             s->asking = 0;
+            s->rdev = NULL;
             sess_out(s, "\n");
             cli_prompt(s);
             return;

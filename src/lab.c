@@ -157,6 +157,12 @@ void dev_reset_config(Device *d)
     d->stp_rapid = d->stp_portfast_default = d->stp_bpduguard_default = 0;
     memset(d->stp_vprio, 0, sizeof d->stp_vprio);
     d->ssh_keys = 0;
+    d->ssh_ver = 0;
+    for (int k = 0; k < d->nusers; k++) {
+        free(d->users[k].secret);
+        free(d->users[k].password);
+    }
+    d->nusers = 0;
     d->default_gw = 0;
     d->ip_routing = d->type == DEV_ROUTER;
     free(d->enable_secret);
@@ -200,9 +206,11 @@ void vlan_defaults(Device *d)
  */
 void boot_apply(Device *d, const char *config)
 {
+    int keys = d->ssh_keys;
     dev_reset_config(d);
     if (!config)
         return;
+    d->ssh_keys = keys;
     for (int i = 0; i < d->nif; i++)
         d->ifs[i].shutdown = 0;
     cli_apply_config(d, config);
@@ -579,6 +587,10 @@ void lab_save_state(void)
             buf_free(&v);
         }
     }
+    /* RSA keys live outside the configuration, as in NVRAM's private-config */
+    for (int i = 0; i < LAB.ndev; i++)
+        if (LAB.devs[i].ssh_keys)
+            buf_printf(&b, "keys %s %d\n", LAB.devs[i].name, LAB.devs[i].ssh_keys);
     char *path = state_path();
     Buf tmp = {0};
     buf_printf(&tmp, "%s.tmp", path);
@@ -636,6 +648,12 @@ int lab_restore_state(void)
             char a[64], ia[32], bb[64], ib[32], e[100];
             if (!strcmp(tag, "cable") && sscanf(p, "cable %63s %31s %63s %31s", a, ia, bb, ib) == 4)
                 lab_cable(a, ia, bb, ib, e, sizeof e);
+            p = nl + 1;
+            continue;
+        }
+        if (!strcmp(tag, "keys")) {
+            if (d)
+                sscanf(p, "keys %*s %d", &d->ssh_keys);
             p = nl + 1;
             continue;
         }

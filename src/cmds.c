@@ -100,7 +100,7 @@ void secret_encode(const char *plain, char *o, size_t n)
     secret_with_salt(salt, plain, o, n);
 }
 
-static int secret_match(const char *stored, const char *plain)
+int secret_match(const char *stored, const char *plain)
 {
     if (strncmp(stored, "$1$", 3))
         return 0;
@@ -236,7 +236,11 @@ static int c_enable(Session *s, char **v, int n, int neg)
     if (s->mode != M_USER)
         return 0;
     Device *d = D(s);
-    if (!s->script && (d->enable_secret || d->enable_password)) {
+    if (s->depth && !d->enable_secret && !d->enable_password) {
+        out(s, "% No password set\n");
+        return 0;
+    }
+    if ((!s->script || s->depth) && (d->enable_secret || d->enable_password)) {
         s->pw_tries = 0;
         ask(s, ASK_PASSWORD_ENABLE, "Password: ");
         return 0;
@@ -254,6 +258,10 @@ static int c_disable(Session *s, char **v, int n, int neg)
 
 static void logout(Session *s)
 {
+    if (s->depth) {
+        remote_end(s, NULL);
+        return;
+    }
     if (s->script) {
         s->closing = 1;
         return;
@@ -1247,6 +1255,7 @@ static int c_login(Session *s, char **v, int n, int neg)
 {
     (void)v;
     L(s)->login = neg ? 0 : n == 2 ? 2 : 1;
+    L(s)->no_login = neg;
     if (!neg && n == 1 && !L(s)->password && s->script != 2)
         out(s, "% Login disabled on line 0, until 'password' is set\n");
     L(s)->set = 1;
@@ -1323,6 +1332,14 @@ void cli_answer(Session *s, const char *a)
         }
         break;
     }
+    case ASK_MODULUS:
+        modulus_answer(s, a);
+        break;
+    case ASK_VTY_USER:
+    case ASK_VTY_PASS:
+    case ASK_SSH_PASS:
+        remote_answer(s, what, a);
+        break;
     case ASK_PASSWORD_LOGIN:
         if (d->con.password && !strcmp(d->con.password, a)) {
             s->logged_in = 1;
@@ -1442,6 +1459,13 @@ const Cmd CMDS[] = {
     { EXEC, 0, "ping WORD", "Send echo messages|Ping destination address or hostname", c_ping, F_HIDDEN },
     { EXEC, 0, "traceroute A.B.C.D", "Trace route to destination|Trace route to destination address or hostname", c_trace, 0 },
     { EXEC, 0, "traceroute WORD", "Trace route to destination|Trace route to destination address or hostname", c_trace, F_HIDDEN },
+    { EXEC, 0, "telnet A.B.C.D", "Open a telnet connection|IP address or hostname of a remote system", c_telnet, 0 },
+    { EXEC, 0, "telnet WORD", "Open a telnet connection|IP address or hostname of a remote system", c_telnet, F_HIDDEN },
+    { EXEC, 0, "ssh -l WORD A.B.C.D", "Open a secure shell client connection|Log in using this user name|Login name|IP address or hostname of a remote system", c_ssh, 0 },
+    { EXEC, 0, "ssh -v <1-2> -l WORD A.B.C.D", "Open a secure shell client connection|Specify SSH Protocol Version|Protocol Version|Log in using this user name|Login name|IP address or hostname of a remote system", c_ssh, 0 },
+    { EXEC, 0, "show privilege", "Show running system information|Show current privilege level", sh_privilege, 0 },
+    { EXEC, 0, "show users", "Show running system information|Display information about terminal lines", sh_users, 0 },
+    { EXEC, 0, "show ip ssh", "Show running system information|IP information|Information on SSH", sh_ip_ssh, 0 },
     { EXEC, 0, "terminal length <0-512>", "Set terminal line parameters|Set number of lines on a screen|Number of lines on screen (0 for no pausing)", c_term_len, 0 },
     { PRIV, 0, "configure terminal", "Enter configuration mode|Configure from the terminal", c_conf_t, 0 },
     { PRIV, 0, "configure", "Enter configuration mode", c_conf, F_HIDDEN },
@@ -1499,6 +1523,19 @@ const Cmd CMDS[] = {
     { CONF, RTR, "ip route A.B.C.D A.B.C.D", "Global IP configuration subcommands|Establish static routes|Destination prefix|Destination prefix mask", c_route_no, F_ONLY_NO },
     { CONF, SWI, "ip default-gateway A.B.C.D", "Global IP configuration subcommands|Specify default gateway (if not routing IP)|IP address of default gateway", c_default_gw, F_NO },
     { CONF, SWI, "ip default-gateway", "Global IP configuration subcommands|Specify default gateway (if not routing IP)", c_default_gw, F_ONLY_NO | F_HIDDEN },
+    { CONF, 0, "username WORD secret LINE", "Establish User Name Authentication|User name|Specify the secret for the user|The UNENCRYPTED (cleartext) user secret", c_username, F_NO },
+    { CONF, 0, "username WORD secret <0-9> WORD", "Establish User Name Authentication|User name|Specify the secret for the user|Encryption type|The secret", c_username, F_HIDDEN },
+    { CONF, 0, "username WORD password LINE", "Establish User Name Authentication|User name|Specify the password for the user|The UNENCRYPTED (cleartext) user password", c_username, F_NO },
+    { CONF, 0, "username WORD password <0-7> WORD", "Establish User Name Authentication|User name|Specify the password for the user|Encryption type|The password", c_username, F_HIDDEN },
+    { CONF, 0, "username WORD privilege <0-15> secret LINE", "Establish User Name Authentication|User name|Set user privilege level|User privilege level|Specify the secret for the user|The UNENCRYPTED (cleartext) user secret", c_username, F_NO },
+    { CONF, 0, "username WORD privilege <0-15> password LINE", "Establish User Name Authentication|User name|Set user privilege level|User privilege level|Specify the password for the user|The UNENCRYPTED (cleartext) user password", c_username, F_NO },
+    { CONF, 0, "username WORD", "Establish User Name Authentication|User name", c_username, F_NO | F_HIDDEN },
+    { CONF, 0, "crypto key generate rsa", "Encryption module|Auth, Encryption and Integrity Algorithms|Generate new keys|Generate RSA keys", c_crypto_key, 0 },
+    { CONF, 0, "crypto key generate rsa general-keys", "Encryption module|Auth, Encryption and Integrity Algorithms|Generate new keys|Generate RSA keys|Generate a general purpose RSA key pair for signing and encryption", c_crypto_key, 0 },
+    { CONF, 0, "crypto key generate rsa general-keys modulus <360-4096>", "Encryption module|Auth, Encryption and Integrity Algorithms|Generate new keys|Generate RSA keys|Generate a general purpose RSA key pair for signing and encryption|Provide number of modulus bits on the command line|size of the key modulus [360-4096]", c_crypto_key, 0 },
+    { CONF, 0, "crypto key generate rsa modulus <360-4096>", "Encryption module|Auth, Encryption and Integrity Algorithms|Generate new keys|Generate RSA keys|Provide number of modulus bits on the command line|size of the key modulus [360-4096]", c_crypto_key, 0 },
+    { CONF, 0, "crypto key zeroize rsa", "Encryption module|Auth, Encryption and Integrity Algorithms|Remove keys|Remove RSA keys", c_crypto_key, 0 },
+    { CONF, 0, "ip ssh version <1-2>", "Global IP configuration subcommands|Configure ssh options|Specify protocol version supported|Protocol version", c_ssh_version, F_NO },
     { CONF, 0, "ip domain-lookup", "Global IP configuration subcommands|Enable IP Domain Name System hostname translation", c_domain_lookup, F_NO },
     { CONF, 0, "ip domain lookup", "Global IP configuration subcommands|IP DNS Resolver|Enable IP Domain Name System hostname translation", c_domain_lookup, F_NO },
     { CONF, 0, "ip domain-name WORD", "Global IP configuration subcommands|Define the default domain name|Default domain name", c_domain_name, F_NO },
@@ -1777,11 +1814,9 @@ static const char *NOSIM[] = {
     "U||rlogin|Open an rlogin connection",
     "U||set|Set system parameter (not config)",
     "U||slip|Start Serial-line IP (SLIP)",
-    "U||ssh|Open a secure shell client connection",
     "U||systat|Display information about terminal lines",
     "U||tclquit|Quit Tool Command Language shell",
     "U||tclsh|Tool Command Language shell",
-    "U||telnet|Open a telnet connection",
     "U||tunnel|Open a tunnel connection",
     "U||udptn|Open an udptn connection",
     "U||where|List active connections",
@@ -1828,7 +1863,6 @@ static const char *NOSIM[] = {
     "U||show lldp|LLDP information",
     "U||show logging|Show the contents of logging buffers",
     "U||show ntp|Network time protocol",
-    "U||show privilege|Show current privilege level",
     "U||show processes|Active process statistics",
     "U||show protocols|Active network routing protocols",
     "U||show sessions|Information about Telnet connections",
@@ -1836,19 +1870,16 @@ static const char *NOSIM[] = {
     "U||show standby|Hot standby protocol information",
     "U||show tech-support|Show system information for Tech-Support",
     "U||show terminal|Display terminal configuration parameters",
-    "U||show users|Display information about terminal lines",
     "U|S|show vtp|VTP information",
     "U||show ip bgp|BGP information",
     "U||show ip eigrp|IP-EIGRP show commands",
     "U||show ip rip|IP RIP show commands",
-    "U||show ip ssh|Information on SSH",
     "C||aaa|Authentication, Authorization and Accounting.",
     "C||alias|Create command alias",
     "C||archive|Archive the configuration",
     "C||boot|Modify system boot parameters",
     "C||clock|Configure time-of-day clock",
     "C|R|config-register|Define the configuration register",
-    "C||crypto|Encryption module",
     "C||default|Set a command to its defaults",
     "C|S|errdisable|Error disable",
     "C||file|Adjust file system parameters",
@@ -1863,14 +1894,12 @@ static const char *NOSIM[] = {
     "C|R|router rip|Routing Information Protocol (RIP)",
     "C|R|router bgp|Border Gateway Protocol (BGP)",
     "C||snmp-server|Modify SNMP engine parameters",
-    "C||username|Establish User Name Authentication",
     "C|S|vtp|Configure global VTP state",
     "C||ip ftp|FTP configuration commands",
     "C||ip host|Add an entry to the ip hostname table",
     "C||ip name-server|Specify address of name server to use",
     "C||ip routing|Enable IP routing",
     "C||ip scp|Scp commands",
-    "C||ip ssh|Configure ssh options",
     "C||ip tftp|tftp configuration commands",
     "I||bandwidth|Set bandwidth informational parameter",
     "I||cdp|CDP interface subcommands",
