@@ -449,10 +449,12 @@ int sh_dhcp_binding(Session *s, char **v, int n, int neg)
 
 int sh_dhcp_pool(Session *s, char **v, int n, int neg)
 {
-    (void)v, (void)n, (void)neg;
+    (void)neg;
     Device *d = s->dev;
     for (int k = 0; k < d->npools; k++) {
         DhcpPool *p = &d->pools[k];
+        if (n == 5 && strcmp(p->name, v[4]))
+            continue;
         int leased = 0;
         for (int q = 0; q < d->nbinds; q++)
             leased += !strcmp(d->binds[q].pool, p->name);

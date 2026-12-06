@@ -1647,6 +1647,7 @@ const Cmd CMDS[] = {
     { PRIV, RTR, "clear ip dhcp binding *", "Reset functions|IP|Delete items from the DHCP database|DHCP address bindings|Clear all automatic bindings", c_clear_dhcp, 0 },
     { EXEC, RTR, "show ip dhcp binding", "Show running system information|IP information|Show items in the DHCP database|DHCP address bindings", sh_dhcp_binding, 0 },
     { EXEC, RTR, "show ip dhcp pool", "Show running system information|IP information|Show items in the DHCP database|DHCP pools information", sh_dhcp_pool, 0 },
+    { EXEC, RTR, "show ip dhcp pool WORD", "Show running system information|IP information|Show items in the DHCP database|DHCP pools information|Pool name", sh_dhcp_pool, 0 },
 
 
     /* spanning tree */

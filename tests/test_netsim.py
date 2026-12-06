@@ -1187,6 +1187,85 @@ class Remote(unittest.TestCase):
         self.assertIn('Current privilege level is 15', out)
 
 
+OSPF_TRIANGLE = """# The triangle with OSPF running on every interface, all costs at their defaults.
+lab ospf-running
+device R1 router at 12 0
+device R2 router at 30 7
+device R3 router at 50 0
+device PC1 pc at 0 0 ip 10.1.1.10/24 gw 10.1.1.1
+device PC3 pc at 64 0 ip 10.3.3.10/24 gw 10.3.3.1
+link R1 Gi0/1 R3 Gi0/1
+link R1 Gi0/0 R2 Gi0/0
+link R2 Gi0/1 R3 Gi0/0
+link R1 Gi0/2 PC1 eth0
+link R3 Gi0/2 PC3 eth0
+config R1
+hostname R1
+interface Loopback0
+ ip address 1.1.1.1 255.255.255.255
+interface GigabitEthernet0/0
+ ip address 10.0.12.1 255.255.255.252
+ no shutdown
+interface GigabitEthernet0/1
+ ip address 10.0.13.1 255.255.255.252
+ no shutdown
+interface GigabitEthernet0/2
+ ip address 10.1.1.1 255.255.255.0
+ no shutdown
+router ospf 1
+ network 10.0.0.0 0.255.255.255 area 0
+ passive-interface GigabitEthernet0/2
+end
+config R2
+hostname R2
+interface Loopback0
+ ip address 2.2.2.2 255.255.255.255
+interface GigabitEthernet0/0
+ ip address 10.0.12.2 255.255.255.252
+ no shutdown
+interface GigabitEthernet0/1
+ ip address 10.0.23.1 255.255.255.252
+ no shutdown
+router ospf 1
+ network 10.0.0.0 0.255.255.255 area 0
+end
+config R3
+hostname R3
+interface Loopback0
+ ip address 3.3.3.3 255.255.255.255
+interface GigabitEthernet0/0
+ ip address 10.0.23.2 255.255.255.252
+ no shutdown
+interface GigabitEthernet0/1
+ ip address 10.0.13.2 255.255.255.252
+ no shutdown
+interface GigabitEthernet0/2
+ ip address 10.3.3.1 255.255.255.0
+ no shutdown
+router ospf 1
+ network 10.0.0.0 0.255.255.255 area 0
+ passive-interface GigabitEthernet0/2
+end
+"""
+
+
+class OspfTriangle(unittest.TestCase):
+
+    def test_equal_paths_through_two_segments(self):
+        lab(OSPF_TRIANGLE)
+        ex('R1', 'conf t', 'int g0/1', 'ip ospf cost 2')
+        out = ex('R1', 'show ip route ospf')
+        self.assertRegex(out, r'O        10\.3\.3\.0/24 \[110/3\] via 10\.0\.12\.2, [0-9:]+, GigabitEthernet0/0\n'
+                              r' +\[110/3\] via 10\.0\.13\.2, [0-9:]+, GigabitEthernet0/1\n')
+
+    def test_dhcp_pool_by_name(self):
+        lab(OSPF_TRIANGLE)
+        ex('R1', 'conf t', 'ip dhcp pool A', 'network 10.9.9.0 255.255.255.0', 'ip dhcp pool B', 'network 10.8.8.0 255.255.255.0')
+        out = ex('R1', 'show ip dhcp pool B')
+        self.assertIn('Pool B :', out)
+        self.assertNotIn('Pool A :', out)
+
+
 class Diagram(unittest.TestCase):
 
     def test_draws(self):

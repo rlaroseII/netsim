@@ -540,7 +540,7 @@ int sh_int_status(Session *s, char **v, int n, int neg)
 {
     (void)v, (void)n, (void)neg;
     Device *d = s->dev;
-    outf(s, "\n%-9s %-18s %-12s %-10s %6s %5s %s\n", "Port", "Name", "Status", "Vlan", "Duplex", "Speed", "Type ");
+    outf(s, "\n%-9s %-18s %-12s %-10s %6s %6s %s\n", "Port", "Name", "Status", "Vlan", "Duplex", "Speed", "Type ");
     for (int i = 0; i < d->nif; i++) {
         Iface *f = &d->ifs[i];
         if (f->kind != IF_PHYS)
@@ -568,7 +568,7 @@ int sh_int_status(Session *s, char **v, int n, int neg)
             snprintf(spd, sizeof spd, "auto");
         char name[19];
         snprintf(name, sizeof name, "%s", f->description ? f->description : "");
-        outf(s, "%-9s %-18s %-12s %-10s %6s %5s %s\n", f->shortname, name, st, vl, dup, spd,
+        outf(s, "%-9s %-18s %-12s %-10s %6s %6s %s\n", f->shortname, name, st, vl, dup, spd,
              gig ? "10/100/1000BaseTX" : "10/100BaseTX");
     }
     return 0;

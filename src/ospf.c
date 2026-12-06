@@ -504,7 +504,11 @@ int ospf_routes(const Device *dd, Route *out, int max)
     for (;;) {
         int u = -1;
         for (int k = 0; k < nn; k++)
-            if (!nodes[k].done && nodes[k].dist >= 0 && (u < 0 || nodes[k].dist < nodes[u].dist))
+            /* (at equal distance, networks first: their edges cost 0, and a router
+             * they lead to may still gain an equal path) */
+            if (!nodes[k].done && nodes[k].dist >= 0 &&
+                (u < 0 || nodes[k].dist < nodes[u].dist ||
+                 (nodes[k].dist == nodes[u].dist && nodes[k].is_net && !nodes[u].is_net)))
                 u = k;
         if (u < 0)
             break;
