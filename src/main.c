@@ -29,6 +29,7 @@ extern int net_quiet;
 static void usage(void)
 {
     fputs("usage: netsim start [LAB] | load LAB | console DEV | exec [-e] DEV [COMMANDS]\n"
+          "              plug DEV PORT DEV PORT | unplug DEV PORT\n"
           "              diagram [--watch] [--color] | status | reset | stop | serve\n",
           stderr);
 }
@@ -345,6 +346,16 @@ int main(int argc, char **argv)
         return diagram(argc - 2, argv + 2);
     if (!strcmp(c, "status"))
         return request("STATUS\n", NULL, 0);
+    if ((!strcmp(c, "plug") && argc == 6) || (!strcmp(c, "unplug") && argc == 4)) {
+        Buf l = {0};
+        buf_printf(&l, "%s", !strcmp(c, "plug") ? "PLUG" : "UNPLUG");
+        for (int i = 2; i < argc; i++)
+            buf_printf(&l, " %s", argv[i]);
+        buf_adds(&l, "\n");
+        int rc = request(l.s, NULL, 0);
+        buf_free(&l);
+        return rc;
+    }
     if (!strcmp(c, "path"))
         return request("PATH\n", NULL, 0);
     if (!strcmp(c, "reset"))

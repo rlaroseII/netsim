@@ -101,7 +101,7 @@ static void iface_text(Buf *b, const Device *d, int i)
     buf_printf(b, "interface %s\n", f->name);
     if (f->description)
         buf_printf(b, " description %s\n", f->description);
-    if (d->type == DEV_SWITCH && f->kind == IF_PHYS) {
+    if (d->type == DEV_SWITCH && (f->kind == IF_PHYS || f->kind == IF_PO)) {
         if (f->access_vlan != 1)
             buf_printf(b, " switchport access vlan %d\n", f->access_vlan);
         if (f->native_vlan != 1)
@@ -120,6 +120,7 @@ static void iface_text(Buf *b, const Device *d, int i)
             buf_adds(b, " switchport mode dynamic desirable\n");
         if (f->nonegotiate)
             buf_adds(b, " switchport nonegotiate\n");
+        l2_if_text(b, d, i);
         if (f->shutdown)
             buf_adds(b, " shutdown\n");
         if (f->duplex[0])
@@ -198,14 +199,15 @@ char *config_text(Device *d)
     buf_adds(&b, "!\n");
     if (!d->cdp)
         buf_adds(&b, "no cdp run\n!\n");
-    if (sw)
-        buf_adds(&b, "spanning-tree mode pvst\nspanning-tree extend system-id\n!\n"
-                     "vlan internal allocation policy ascending\n!\n");
+    if (sw) {
+        stp_config_text(&b, d);
+        buf_adds(&b, "!\nvlan internal allocation policy ascending\n!\n");
+    }
     /* loopbacks, then physical ports (each with its subinterfaces), then the rest */
     for (int pass = 0; pass < 3; pass++)
         for (int i = 0; i < d->nif; i++) {
             const Iface *f = &d->ifs[i];
-            int p = f->kind == IF_LOOP ? 0 : f->kind == IF_PHYS ? 1 : f->kind == IF_SUB ? -1 : 2;
+            int p = f->kind == IF_LOOP || f->kind == IF_PO ? 0 : f->kind == IF_PHYS ? 1 : f->kind == IF_SUB ? -1 : 2;
             if (!f->exists || p != pass)
                 continue;
             iface_text(&b, d, i);
@@ -345,7 +347,10 @@ static void show_one_if(Session *s, int i)
     Iface *f = &d->ifs[i];
     char mac[16];
     mac_str(f->mac, mac);
-    outf(s, "%s is %s, line protocol is %s \n", f->name, status_str(d, i), if_up(d, i) ? "up" : "down");
+    if (f->errdis[0])
+        outf(s, "%s is down, line protocol is down (err-disabled) \n", f->name);
+    else
+        outf(s, "%s is %s, line protocol is %s \n", f->name, status_str(d, i), if_up(d, i) ? "up" : "down");
     const char *hw = f->kind == IF_LOOP ? "Loopback" : f->kind == IF_SVI ? "EtherSVI"
                      : d->type == DEV_ROUTER ? "CN Gigabit Ethernet"
                      : !strncmp(f->name, "Gig", 3) ? "Gigabit Ethernet" : "Fast Ethernet";
@@ -448,7 +453,7 @@ int sh_int_status(Session *s, char **v, int n, int neg)
         if (f->kind != IF_PHYS)
             continue;
         int up = if_link_up(d, i);
-        const char *st = f->shutdown ? "disabled" : up ? "connected" : "notconnect";
+        const char *st = f->errdis[0] ? "err-disabled" : f->shutdown ? "disabled" : up ? "connected" : "notconnect";
         if (up && sw_oper_mode(d, i) == SW_ACCESS && !vlan_exists(d, f->access_vlan))
             st = "inactive";
         char vl[12];

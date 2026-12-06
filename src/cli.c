@@ -66,7 +66,8 @@ static int is_param(const char *t)
 
 /* --- interface names as typed ---------------------------------------------------- */
 
-static const char *IFTYPES[] = { "GigabitEthernet", "FastEthernet", "Vlan", "Loopback", "Ethernet" };
+static const char *IFTYPES[] = { "GigabitEthernet", "FastEthernet", "Vlan", "Loopback", "Ethernet", "Port-channel" };
+#define NIFTYPES 6
 
 static int dev_has_type(const Device *d, int k)
 {
@@ -76,6 +77,8 @@ static int dev_has_type(const Device *d, int k)
         return d->type == DEV_SWITCH;
     if (k == 4)
         return 0;
+    if (k == 5)
+        return d->type == DEV_SWITCH;
     for (int i = 0; i < d->nif; i++)
         if (!strncmp(d->ifs[i].name, IFTYPES[k], strlen(IFTYPES[k])))
             return 1;
@@ -91,13 +94,13 @@ static int match_if(const Device *d, char **tok, int ntok, int i, int allow_new,
 {
     const char *t = tok[i];
     size_t a = 0;
-    while (t[a] && isalpha((unsigned char)t[a]))
+    while (t[a] && (isalpha((unsigned char)t[a]) || (t[a] == '-' && isalpha((unsigned char)t[a + 1]))))
         a++;
     *caret = 0;
     if (!a)
         return 0;
     int found = -1, n = 0;
-    for (int k = 0; k < 5; k++)
+    for (int k = 0; k < NIFTYPES; k++)
         if (dev_has_type(d, k) && a <= strlen(IFTYPES[k]) && !strncasecmp(t, IFTYPES[k], a)) {
             found = k;
             n++;
@@ -105,7 +108,7 @@ static int match_if(const Device *d, char **tok, int ntok, int i, int allow_new,
     if (n != 1) {
         /* how much of the word could be a type */
         size_t best = 0;
-        for (int k = 0; k < 5; k++) {
+        for (int k = 0; k < NIFTYPES; k++) {
             if (!dev_has_type(d, k))
                 continue;
             size_t m = 0;
@@ -134,9 +137,10 @@ static int match_if(const Device *d, char **tok, int ntok, int i, int allow_new,
     /* creatable: subinterfaces of existing ports, loopbacks, VLAN interfaces */
     if (allow_new) {
         char *end;
-        if (found == 3 || found == 2) {
+        if (found == 3 || found == 2 || found == 5) {
             long v = strtol(num, &end, 10);
-            if (!*end && end != num && v >= (found == 2 ? 1 : 0) && v <= (found == 2 ? 4094 : 2147483647L)) {
+            long lo = found == 3 ? 0 : 1, hi = found == 2 ? 4094 : found == 5 ? 6 : 2147483647L;
+            if (!*end && end != num && v >= lo && v <= hi) {
                 snprintf(out, 64, "%s%ld", IFTYPES[found], v);
                 return used;
             }
@@ -658,6 +662,8 @@ static void run_cmd(Session *s, Parse *p, int neg)
         free(before);
     }
     ospf_report(ob);
+    stp_changed();
+    stp_guards();
 }
 
 /* exec mode: a word that is no command is a host to telnet to */
@@ -779,7 +785,7 @@ static int next_words(Session *s, Toks *k, int upto, int mode, int neg, int from
             continue;
         if (!strcmp(w, "IF") || !strcmp(w, "IFNEW") || !strcmp(w, "IFRANGE")) {
             /* the interface types this device has */
-            for (int t = 0; t < 5 && n < max; t++) {
+            for (int t = 0; t < NIFTYPES && n < max; t++) {
                 if (!dev_has_type(s->dev, t))
                     continue;
                 int dup = 0;
@@ -789,7 +795,8 @@ static int next_words(Session *s, Toks *k, int upto, int mode, int neg, int from
                 if (dup)
                     continue;
                 static const char *ifh[] = { "GigabitEthernet IEEE 802.3z", "FastEthernet IEEE 802.3",
-                                             "Catalyst Vlans", "Loopback interface", "IEEE 802.3" };
+                                             "Catalyst Vlans", "Loopback interface", "IEEE 802.3",
+                                             "Ethernet Channel of interfaces" };
                 items[n].word = IFTYPES[t];
                 items[n].help = ifh[t];
                 n++;

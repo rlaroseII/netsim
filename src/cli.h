@@ -121,6 +121,19 @@ void dhcp_config_text(Buf *b, const Device *d);
 void pc_dhcp_renew(Session *s);
 void pc_dhcp_release(Session *s);
 
+/* l2_cmds.c */
+int c_stp_mode(Session *, char **, int, int);
+int c_stp_prio(Session *, char **, int, int);
+int c_stp_default(Session *, char **, int, int);
+int c_stp_if(Session *, char **, int, int);
+int sh_stp(Session *, char **, int, int);
+int c_channel_group(Session *, char **, int, int);
+int sh_ec_summary(Session *, char **, int, int);
+int c_psec(Session *, char **, int, int);
+int sh_psec(Session *, char **, int, int);
+void stp_config_text(Buf *b, const Device *d);
+void l2_if_text(Buf *b, const Device *d, int i);
+
 /* cmds.c */
 void do_reload(Device *d);
 void sess_reload_notice(Device *d);

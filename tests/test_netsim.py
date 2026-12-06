@@ -904,6 +904,162 @@ class Dhcp(unittest.TestCase):
         self.assertIn('S*    0.0.0.0/0 [254/0] via 10.0.12.1', out)
 
 
+STP_LAB = """lab stp
+device SW1 switch at 20 0
+device SW2 switch at 4 8
+device SW3 switch at 36 8
+device PC1 pc at 2 16 ip 10.0.0.1/24
+device PC3 pc at 38 16 ip 10.0.0.3/24
+link SW1 Gi0/1 SW2 Gi0/1
+link SW1 Gi0/2 SW3 Gi0/1
+link SW2 Gi0/2 SW3 Gi0/2
+link SW2 Fa0/23 SW3 Fa0/23
+link SW2 Fa0/24 SW3 Fa0/24
+link SW2 Fa0/1 PC1 eth0
+link SW3 Fa0/1 PC3 eth0
+"""
+for _sw in ('SW1', 'SW2', 'SW3'):
+    STP_LAB += "config %s\nhostname %s\ninterface range GigabitEthernet0/1 - 2\n switchport mode trunk\nend\n" % (_sw, _sw)
+
+
+def ports(dev, vlan=1):
+    out = ex(dev, 'show spanning-tree vlan %d' % vlan)
+    return {l.split()[0]: (l.split()[1], l.split()[2]) for l in out.split('\n')
+            if l[:2] in ('Fa', 'Gi', 'Po') and len(l.split()) > 3}
+
+
+class SpanningTree(unittest.TestCase):
+
+    def setUp(self):
+        lab(STP_LAB)
+
+    def test_lowest_mac_is_root_and_loops_block(self):
+        out = ex('SW1', 'show spanning-tree vlan 1')
+        self.assertIn('             This bridge is the root\n', out)
+        self.assertIn('Interface           Role Sts Cost      Prio.Nbr Type\n', out)
+        self.assertEqual(ports('SW3')['Gi0/2'], ('Altn', 'BLK'))
+        self.assertEqual(ports('SW3')['Fa0/23'], ('Altn', 'BLK'))
+        self.assertEqual(ports('SW2')['Gi0/2'], ('Desg', 'FWD'))
+        self.assertIn('Packets: Sent = 4, Received = 4', ex('PC1', 'ping 10.0.0.3'))
+
+    def test_root_primary(self):
+        ex('SW3', 'conf t', 'spanning-tree vlan 1 root primary')
+        out = ex('SW3', 'show spanning-tree vlan 1')
+        self.assertIn('This bridge is the root', out)
+        self.assertIn('Bridge ID  Priority    24577  (priority 24576 sys-id-ext 1)', out)
+        self.assertIn('spanning-tree vlan 1 priority 24576\n', ex('SW3', 'show running-config'))
+        self.assertEqual(ports('SW1')['Gi0/2'], ('Root', 'FWD'))
+
+    def test_priority_increments(self):
+        out = ex('SW1', 'conf t', 'spanning-tree vlan 1 priority 1000')
+        self.assertIn('% Bridge Priority must be in increments of 4096.', out)
+
+    def test_cut_the_root_port(self):
+        ex('SW3', 'conf t', 'int g0/1', 'shutdown')
+        self.assertEqual(ports('SW3')['Gi0/2'], ('Root', 'FWD'))
+        self.assertIn('Received = 4', ex('PC1', 'ping 10.0.0.3'))
+
+    def test_portfast_and_bpduguard(self):
+        out = ex('SW2', 'conf t', 'int fa0/23', 'spanning-tree portfast', 'spanning-tree bpduguard enable')
+        self.assertIn('%Warning: portfast should only be enabled on ports connected to a single', out)
+        self.assertIn('err-disabled', ex('SW2', 'show interfaces status'))
+        self.assertIn('FastEthernet0/23 is down, line protocol is down (err-disabled)', ex('SW2', 'show interfaces fa0/23'))
+        ex('SW2', 'conf t', 'int fa0/23', 'no spanning-tree bpduguard enable', 'shutdown', 'no shutdown')
+        self.assertNotIn('err-disabled', ex('SW2', 'show interfaces status'))
+        self.assertIn('P2p Edge', ex('SW1', 'conf t', 'int g0/1', 'spanning-tree portfast', 'do show spanning-tree') or
+                      ex('SW1', 'show spanning-tree'))
+
+    def test_rapid(self):
+        ex('SW1', 'conf t', 'spanning-tree mode rapid-pvst')
+        self.assertIn('Spanning tree enabled protocol rstp', ex('SW1', 'show spanning-tree'))
+        self.assertIn('Switch is in rapid-pvst mode', ex('SW1', 'show spanning-tree summary'))
+
+
+class EtherChannel(unittest.TestCase):
+
+    def setUp(self):
+        lab(STP_LAB)
+
+    def bundle(self, a, b):
+        ex('SW2', 'conf t', 'int range fa0/23 - 24', 'channel-group 1 mode ' + a)
+        ex('SW3', 'conf t', 'int range fa0/23 - 24', 'channel-group 1 mode ' + b)
+        return ex('SW2', 'show etherchannel summary')
+
+    def test_lacp(self):
+        out = ex('SW2', 'conf t', 'int range fa0/23 - 24', 'channel-group 1 mode active')
+        self.assertIn('Creating a port-channel interface Port-channel 1', out)
+        out = self.bundle('active', 'passive')
+        self.assertRegex(out, r'1 +Po1\(SU\) +LACP +Fa0/23\(P\) +Fa0/24\(P\)')
+        self.assertIn('Po1', ports('SW3'))
+        self.assertNotIn('Fa0/23', ports('SW3'))
+
+    def test_modes(self):
+        self.assertIn('Fa0/23(P)', self.bundle('desirable', 'auto'))
+        lab(STP_LAB)
+        self.assertNotIn('Fa0/23(P)', self.bundle('passive', 'passive'))
+        lab(STP_LAB)
+        self.assertNotIn('Fa0/23(P)', self.bundle('on', 'active'))
+
+    def test_mismatch_suspends(self):
+        ex('SW2', 'conf t', 'int fa0/24', 'switchport access vlan 10')
+        self.assertNotIn('Fa0/24(P)', self.bundle('active', 'active'))
+
+    def test_po_config(self):
+        self.bundle('active', 'active')
+        ex('SW2', 'conf t', 'int po1', 'switchport mode trunk')
+        run = ex('SW2', 'show running-config')
+        self.assertIn('interface Port-channel1\n switchport mode trunk\n', run)
+        self.assertIn('interface FastEthernet0/23\n switchport mode trunk\n channel-group 1 mode active\n', run)
+
+
+PSEC_LAB = """lab psec
+device SW1 switch at 10 0
+device PC1 pc at 0 8 ip 10.0.0.1/24
+device PC2 pc at 20 8 ip 10.0.0.2/24
+device PC9 pc at 30 8 ip 10.0.0.9/24
+link SW1 Fa0/1 PC1 eth0
+link SW1 Fa0/2 PC2 eth0
+config SW1
+hostname SW1
+interface FastEthernet0/1
+ switchport mode access
+ switchport port-security
+ switchport port-security mac-address sticky
+end
+"""
+
+
+class PortSecurity(unittest.TestCase):
+
+    def setUp(self):
+        lab(PSEC_LAB)
+
+    def test_dynamic_port_refused(self):
+        out = ex('SW1', 'conf t', 'int fa0/2', 'switchport port-security')
+        self.assertIn('Command rejected: FastEthernet0/2 is a dynamic port.', out)
+
+    def test_sticky_then_violation(self):
+        self.assertIn('Received = 4', ex('PC1', 'ping 10.0.0.2'))
+        run = ex('SW1', 'show running-config')
+        self.assertRegex(run, r' switchport port-security mac-address sticky [0-9a-f]{4}\.[0-9a-f]{4}\.[0-9a-f]{4}\n')
+        self.assertIn('OK', ns('unplug', 'PC1', 'eth0'))
+        self.assertIn('OK', ns('plug', 'SW1', 'Fa0/1', 'PC9', 'eth0'))
+        self.assertNotIn('bytes=32', ex('PC9', 'ping 10.0.0.2'))
+        out = ex('SW1', 'show port-security interface fa0/1')
+        self.assertIn('Port Status                : Secure-shutdown', out)
+        self.assertIn('Security Violation Count   : 1', out)
+        self.assertIn('err-disabled', ex('SW1', 'show interfaces status'))
+
+    def test_restrict(self):
+        ex('SW1', 'conf t', 'int fa0/1', 'switchport port-security violation restrict')
+        ex('PC1', 'ping 10.0.0.2')
+        ns('unplug', 'PC1', 'eth0')
+        ns('plug', 'SW1', 'Fa0/1', 'PC9', 'eth0')
+        self.assertNotIn('bytes=32', ex('PC9', 'ping 10.0.0.2'))
+        self.assertNotIn('err-disabled', ex('SW1', 'show interfaces status'))
+        self.assertRegex(ex('SW1', 'show port-security'), r'Fa0/1 +1 +1 +\d+ +Restrict')
+
+
 class Diagram(unittest.TestCase):
 
     def test_draws(self):

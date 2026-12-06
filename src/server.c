@@ -84,6 +84,7 @@ const char *sock_path(void)
 
 void lab_changed(void)
 {
+    stp_changed();
     if (!dirty)
         dirty_at = now_ms();
     dirty = 1;
@@ -454,6 +455,23 @@ static void first_line(Client *c, char *line)
         char *t = diagram_text(w, color);
         write_all(c->fd, t, strlen(t));
         free(t);
+        c->done = 1;
+    } else if (!strcmp(cmd, "PLUG") || !strcmp(cmd, "UNPLUG")) {
+        char a[64] = "", ia[32] = "", b[64] = "", ib[32] = "", err[200] = "";
+        int got = sscanf(arg, "%63s %31s %63s %31s", a, ia, b, ib);
+        unsigned char *before = xmalloc((size_t)(LAB.ndev ? LAB.ndev : 1) * MAX_IF);
+        if_snapshot(before);
+        void *ob = ospf_snapshot();
+        int rc = !strcmp(cmd, "PLUG") ? (got == 4 ? lab_cable(a, ia, b, ib, err, sizeof err)
+                                                  : (snprintf(err, sizeof err, "plug DEV PORT DEV PORT"), -1))
+                                      : (got >= 2 ? lab_cable(a, ia, NULL, NULL, err, sizeof err)
+                                                  : (snprintf(err, sizeof err, "unplug DEV PORT"), -1));
+        lab_changed();
+        if_report(before);
+        ospf_report(ob);
+        stp_guards();
+        free(before);
+        reply(c, rc < 0 ? "ERR %s\n" : "OK\n", err);
         c->done = 1;
     } else if (!strcmp(cmd, "PATH")) {
         reply(c, "%s\n", LAB.last_path ? LAB.last_path : "");

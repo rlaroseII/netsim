@@ -85,11 +85,32 @@ typedef struct {
     char helper[4][16];     /* ip helper-address (as typed) */
     int ip_dhcp;            /* ip address dhcp */
     char errdis[24];        /* err-disabled: the cause ("": not) */
+    /* spanning tree */
+    int stp_portfast;       /* 0 default, 1 spanning-tree portfast, 2 portfast disable */
+    int stp_bpduguard;      /* 0 default, 1 enable, 2 disable */
+    int stp_cost;           /* 0: from the speed */
+    int stp_prio;           /* 128 */
+    /* EtherChannel: the group and how it was asked for */
+    int chan;               /* 0: none */
+    int chan_mode;          /* CH_ON, CH_ACTIVE, CH_PASSIVE, CH_DESIRABLE, CH_AUTO */
+    /* port security */
+    int psec;
+    int psec_max;           /* 1 */
+    int psec_viol;          /* PSEC_SHUTDOWN, PSEC_RESTRICT, PSEC_PROTECT */
+    int psec_sticky;
+    uint8_t psec_mac[8][6];
+    int psec_kind[8];       /* 0 dynamic, 1 sticky, 2 configured */
+    int npsec;
+    int psec_count;         /* violations */
+    uint8_t psec_last[6];
+    int psec_last_vlan;
 } Iface;
 
 enum { NAT_INSIDE = 1, NAT_OUTSIDE = 2 };
+enum { CH_ON = 1, CH_ACTIVE, CH_PASSIVE, CH_DESIRABLE, CH_AUTO };
+enum { PSEC_SHUTDOWN, PSEC_RESTRICT, PSEC_PROTECT };
 
-enum { IF_PHYS, IF_SUB, IF_SVI, IF_LOOP, IF_NIC };
+enum { IF_PHYS, IF_SUB, IF_SVI, IF_LOOP, IF_NIC, IF_PO };
 
 typedef struct {
     uint32_t net, mask;
@@ -262,6 +283,10 @@ struct Device {
     MacEntry *macs;
     int nmacs;
     Ospf ospf;
+    /* spanning tree (switches) */
+    int stp_rapid;
+    unsigned short stp_vprio[MAX_VLAN + 1];     /* 0: 32768 */
+    int stp_portfast_default, stp_bpduguard_default;
     Acl *acls;
     int nacl;
     NatStatic *nat_static;
@@ -307,6 +332,7 @@ extern Lab LAB;
 
 /* lab.c */
 int lab_load(const char *path, char *err, size_t errlen);
+int lab_cable(const char *a, const char *ia, const char *b, const char *ib, char *err, size_t n);
 void lab_free(void);
 Device *dev_find(const char *name);
 int dev_index(const Device *d);
@@ -367,6 +393,15 @@ void acl_free_all(Device *d);
 void nat_free_all(Device *d);
 const char *port_name(int proto, int port);
 int port_parse(int proto, const char *s);
+
+/* stp.c: spanning tree, EtherChannel, port security */
+void stp_changed(void);                     /* the topology may have changed: forget what was worked out */
+int stp_forwarding(Device *d, int i, int vlan);     /* frames in VLAN vlan pass port i */
+int ec_carrier(Device *d, int i);           /* the port a bundle's frames leave by: 1 yes (or not bundled) */
+int ec_bundled(const Device *d, int i);     /* the member is in its bundle */
+int ec_po_up(const Device *d, int po);      /* a Port-channel interface: some member bundled */
+int psec_allow(Device *d, int i, const uint8_t *mac, int vlan);   /* port security: 1 let in */
+void stp_guards(void);                      /* BPDU guard: ports that hear a switch go err-disabled */
 
 /* dhcp.c */
 void dhcp_free_all(Device *d);

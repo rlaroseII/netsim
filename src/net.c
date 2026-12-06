@@ -25,8 +25,10 @@ static int vlan_has_port(const Device *d, int v);
 int if_link_up(const Device *d, int i)
 {
     const Iface *f = &d->ifs[i];
-    if (!f->exists || f->shutdown)
+    if (!f->exists || f->shutdown || f->errdis[0])
         return 0;
+    if (f->kind == IF_PO)
+        return ec_po_up(d, i);
     switch (f->kind) {
     case IF_PHYS:
     case IF_NIC: {
@@ -99,6 +101,11 @@ static int port_in_vlan(const Device *d, int i, int v)
     return f->access_vlan == v;
 }
 
+int port_in_vlan_pub(const Device *d, int i, int v)
+{
+    return port_in_vlan(d, i, v);
+}
+
 static int vlan_has_port(const Device *d, int v)
 {
     for (int i = 0; i < d->nif; i++)
@@ -119,6 +126,7 @@ typedef struct {
 typedef struct {
     Node *n;
     int nn, cap;
+    const uint8_t *smac;    /* the sender's MAC (port security) */
 } Flood;
 
 static void fl_push(Flood *f, Node x)
@@ -173,6 +181,8 @@ static void arrive(Flood *f, int dev, int port, int tag, int parent)
     }
     if (!vlan_exists(d, v) || visited(f, dev, v))
         return;
+    if (!stp_forwarding(d, port, v) || (f->smac && !psec_allow(d, port, f->smac, v)))
+        return;
     int me = f->nn;
     fl_push(f, (Node){ dev, port, v, parent, -1 });
     /* the switch's own interface in that VLAN */
@@ -182,8 +192,10 @@ static void arrive(Flood *f, int dev, int port, int tag, int parent)
             fl_push(f, (Node){ dev, -1, v, me, i });
     }
     for (int i = 0; i < d->nif; i++) {
-        if (i == port || !port_in_vlan(d, i, v))
+        if (i == port || !port_in_vlan(d, i, v) || !stp_forwarding(d, i, v) || !ec_carrier(d, i))
             continue;
+        if (d->ifs[port].chan && d->ifs[i].chan == d->ifs[port].chan)
+            continue;   /* not back into its own bundle */
         Iface *o = &d->ifs[i];
         int t = sw_oper_mode(d, i) == SW_TRUNK && v != o->native_vlan ? v : 0;
         int child = f->nn;
@@ -198,6 +210,7 @@ static void arrive(Flood *f, int dev, int port, int tag, int parent)
 static void flood(Device *d, int i, Flood *f)
 {
     memset(f, 0, sizeof *f);
+    f->smac = d->ifs[i].mac;
     int di = dev_index(d);
     Iface *x = &d->ifs[i];
     fl_push(f, (Node){ di, i, 0, -1, -3 });
@@ -206,7 +219,7 @@ static void flood(Device *d, int i, Flood *f)
         int me = f->nn;
         fl_push(f, (Node){ di, -1, v, 0, -1 });
         for (int k = 0; k < d->nif; k++) {
-            if (!port_in_vlan(d, k, v))
+            if (!port_in_vlan(d, k, v) || !stp_forwarding(d, k, v) || !ec_carrier(d, k))
                 continue;
             Iface *o = &d->ifs[k];
             int t = sw_oper_mode(d, k) == SW_TRUNK && v != o->native_vlan ? v : 0;
@@ -556,8 +569,15 @@ static int arp_resolve(Device *d, int i, uint32_t target, int *rdev, int *rif, i
         if (n->endpoint == -1 && n->port >= 0 && LAB.devs[n->dev].type == DEV_SWITCH)
             mac_learn(&LAB.devs[n->dev], smac, n->vlan, n->port);
     }
-    /* the reply, the switches on the way back */
+    /* the reply, the switches on the way back (port security sees it come in) */
     const uint8_t *emac = e->ifs[h->endpoint].mac;
+    for (int x = hit; x > 0; x = f.n[x].parent) {
+        Node *n = &f.n[x];
+        if (n->endpoint == -2 && !psec_allow(&LAB.devs[n->dev], n->port, emac, n->vlan)) {
+            free(f.n);
+            return -1;
+        }
+    }
     for (int x = hit; x > 0; x = f.n[x].parent) {
         Node *n = &f.n[x];
         if (n->endpoint == -2)

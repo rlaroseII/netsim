@@ -73,6 +73,8 @@ int if_add(Device *d, const char *name, int kind, int parent)
     f->shutdown = (kind == IF_PHYS && d->type == DEV_ROUTER) || kind == IF_SVI;
     f->ospf_prio = 1;
     f->ospf_area = -1;
+    f->stp_prio = 128;
+    f->psec_max = 1;
     set_mac(d, i);
     return i;
 }
@@ -132,6 +134,14 @@ void dev_reset_config(Device *d)
         memset(f->helper, 0, sizeof f->helper);
         f->ip_dhcp = 0;
         f->errdis[0] = '\0';
+        f->stp_portfast = f->stp_bpduguard = f->stp_cost = 0;
+        f->stp_prio = 128;
+        f->chan = f->chan_mode = 0;
+        f->psec = f->psec_sticky = f->npsec = f->psec_count = 0;
+        f->psec_max = 1;
+        f->psec_viol = PSEC_SHUTDOWN;
+        if (f->kind == IF_PO)
+            f->exists = 0;
         if (f->kind == IF_SUB || f->kind == IF_LOOP || (f->kind == IF_SVI && strcmp(f->name, "Vlan1")))
             f->exists = 0;
         f->shutdown = (f->kind == IF_PHYS && d->type == DEV_ROUTER) || f->kind == IF_SVI;
@@ -144,6 +154,8 @@ void dev_reset_config(Device *d)
     acl_free_all(d);
     nat_free_all(d);
     dhcp_free_all(d);
+    d->stp_rapid = d->stp_portfast_default = d->stp_bpduguard_default = 0;
+    memset(d->stp_vprio, 0, sizeof d->stp_vprio);
     d->ssh_keys = 0;
     d->default_gw = 0;
     d->ip_routing = d->type == DEV_ROUTER;
@@ -280,6 +292,49 @@ static int link_if(Device *d, const char *spec)
     return -1;
 }
 
+/* a cable plugged in (or, with b NULL, pulled out of a's port) */
+int lab_cable(const char *a, const char *ia, const char *b, const char *ib, char *err, size_t n)
+{
+    Device *da = dev_find(a);
+    if (!da) {
+        snprintf(err, n, "no device %s", a);
+        return -1;
+    }
+    int pa = link_if(da, ia);
+    if (pa < 0 || (da->ifs[pa].kind != IF_PHYS && da->ifs[pa].kind != IF_NIC)) {
+        snprintf(err, n, "%s has no port %s", a, ia);
+        return -1;
+    }
+    if (!b) {
+        Iface *f = &da->ifs[pa];
+        if (f->peer_dev >= 0) {
+            LAB.devs[f->peer_dev].ifs[f->peer_if].peer_dev = -1;
+            LAB.devs[f->peer_dev].ifs[f->peer_if].peer_if = -1;
+        }
+        f->peer_dev = f->peer_if = -1;
+        return 0;
+    }
+    Device *db = dev_find(b);
+    if (!db) {
+        snprintf(err, n, "no device %s", b);
+        return -1;
+    }
+    int pb = link_if(db, ib);
+    if (pb < 0 || (db->ifs[pb].kind != IF_PHYS && db->ifs[pb].kind != IF_NIC)) {
+        snprintf(err, n, "%s has no port %s", b, ib);
+        return -1;
+    }
+    if (da->ifs[pa].peer_dev >= 0 || db->ifs[pb].peer_dev >= 0) {
+        snprintf(err, n, "a cable is in that port already (netsim unplug first)");
+        return -1;
+    }
+    da->ifs[pa].peer_dev = dev_index(db);
+    da->ifs[pa].peer_if = pb;
+    db->ifs[pb].peer_dev = dev_index(da);
+    db->ifs[pb].peer_if = pa;
+    return 0;
+}
+
 int lab_load(const char *path, char *err, size_t errlen)
 {
     char *text = read_file(path);
@@ -289,6 +344,7 @@ int lab_load(const char *path, char *err, size_t errlen)
     }
     lab_free();
     ospf_forget();
+    stp_changed();
     LAB.file = xstrdup(path);
     int rc = 0, ln = 0;
     Device *cfg = NULL;
@@ -454,8 +510,10 @@ int lab_load(const char *path, char *err, size_t errlen)
         LAB.name = xstrdup("lab");
     for (int i = 0; i < LAB.ndev; i++)
         LAB.devs[i].config_changed = 0;
-    if (rc == 0)
+    if (rc == 0) {
+        stp_guards();
         dhcp_lab_start();
+    }
     return rc;
 }
 
@@ -488,6 +546,15 @@ void lab_save_state(void)
         return;
     Buf b = {0};
     buf_printf(&b, "netsim-state 1\nfile %s\n", LAB.file);
+    /* the cables as they are now (netsim plug and unplug change them) */
+    for (int i = 0; i < LAB.ndev; i++)
+        for (int k = 0; k < LAB.devs[i].nif; k++) {
+            Iface *f = &LAB.devs[i].ifs[k];
+            if (f->peer_dev > i || (f->peer_dev == i && f->peer_if > k))
+                buf_printf(&b, "cable %s %s %s %s\n", LAB.devs[i].name, f->shortname, LAB.devs[f->peer_dev].name,
+                           LAB.devs[f->peer_dev].ifs[f->peer_if].shortname);
+        }
+    buf_adds(&b, "cables-end x\n");
     for (int i = 0; i < LAB.ndev; i++) {
         Device *d = &LAB.devs[i];
         if (d->type == DEV_PC) {
@@ -548,6 +615,7 @@ int lab_restore_state(void)
         return -1;
     }
     p = nl + 1;
+    int cables_reset = 0;
     while (*p) {
         char tag[16], name[64];
         size_t n = 0;
@@ -557,6 +625,20 @@ int lab_restore_state(void)
         nl = strchr(p, '\n');
         if (!nl)
             break;
+        if (!strcmp(tag, "cable") || !strcmp(tag, "cables-end")) {
+            if (!cables_reset) {
+                /* the saved cables replace the lab file's */
+                for (int i = 0; i < LAB.ndev; i++)
+                    for (int k = 0; k < LAB.devs[i].nif; k++)
+                        LAB.devs[i].ifs[k].peer_dev = LAB.devs[i].ifs[k].peer_if = -1;
+                cables_reset = 1;
+            }
+            char a[64], ia[32], bb[64], ib[32], e[100];
+            if (!strcmp(tag, "cable") && sscanf(p, "cable %63s %31s %63s %31s", a, ia, bb, ib) == 4)
+                lab_cable(a, ia, bb, ib, e, sizeof e);
+            p = nl + 1;
+            continue;
+        }
         if (!strcmp(tag, "pc")) {
             char ip[32], gw[32];
             int len;

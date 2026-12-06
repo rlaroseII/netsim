@@ -170,7 +170,16 @@ static int targets(Session *s, int *list)
         return s->nrange;
     }
     list[0] = s->cur_if;
-    return 1;
+    int n = 1;
+    /* a Port-channel: what is set on it is set on its members too */
+    Iface *f = &s->dev->ifs[s->cur_if];
+    if (f->kind == IF_PO) {
+        int g = atoi(f->name + 12);
+        for (int k = 0; k < s->dev->nif && n < MAX_IF; k++)
+            if (s->dev->ifs[k].chan == g)
+                list[n++] = k;
+    }
+    return n;
 }
 
 static int if_create(Device *d, const char *name)
@@ -178,7 +187,8 @@ static int if_create(Device *d, const char *name)
     int i = if_find(d, name);
     if (i >= 0)
         return i;
-    int kind = !strncmp(name, "Vlan", 4) ? IF_SVI : !strncmp(name, "Loopback", 8) ? IF_LOOP : IF_SUB;
+    int kind = !strncmp(name, "Vlan", 4) ? IF_SVI : !strncmp(name, "Loopback", 8) ? IF_LOOP
+               : !strncmp(name, "Port-channel", 12) ? IF_PO : IF_SUB;
     int parent = -1;
     if (kind == IF_SUB) {
         char base[64];
@@ -1053,7 +1063,7 @@ static int c_duplex(Session *s, char **v, int n, int neg)
 
 static int l2_only(Session *s)
 {
-    if (s->mode != M_RANGE && cur(s)->kind != IF_PHYS) {
+    if (s->mode != M_RANGE && cur(s)->kind != IF_PHYS && cur(s)->kind != IF_PO) {
         caret_word(s, 0);
         return 0;
     }
@@ -1520,7 +1530,6 @@ const Cmd CMDS[] = {
     { CONF, 0, "control-plane", "", c_ignore, F_HIDDEN },
     { CONF, 0, "scheduler LINE", "", c_ignore, F_HIDDEN },
     { CONF, 0, "system LINE", "", c_ignore, F_HIDDEN },
-    { CONF, 0, "spanning-tree LINE", "", c_ignore, F_HIDDEN },
     { CONF, 0, "vlan internal LINE", "", c_ignore, F_HIDDEN },
     { CONF, 0, "line aux <0-0>", "", c_ignore, F_HIDDEN },
 
@@ -1599,6 +1608,55 @@ const Cmd CMDS[] = {
     { PRIV, RTR, "clear ip dhcp binding *", "Reset functions|IP|Delete items from the DHCP database|DHCP address bindings|Clear all automatic bindings", c_clear_dhcp, 0 },
     { EXEC, RTR, "show ip dhcp binding", "Show running system information|IP information|Show items in the DHCP database|DHCP address bindings", sh_dhcp_binding, 0 },
     { EXEC, RTR, "show ip dhcp pool", "Show running system information|IP information|Show items in the DHCP database|DHCP pools information", sh_dhcp_pool, 0 },
+
+
+    /* spanning tree */
+    { CONF, SWI, "spanning-tree mode pvst", "Spanning Tree Subsystem|Spanning tree operating mode|Per-Vlan spanning tree mode", c_stp_mode, F_NO },
+    { CONF, SWI, "spanning-tree mode rapid-pvst", "Spanning Tree Subsystem|Spanning tree operating mode|Per-Vlan rapid spanning tree mode", c_stp_mode, F_NO },
+    { CONF, SWI, "spanning-tree mode", "", c_stp_mode, F_ONLY_NO | F_HIDDEN },
+    { CONF, SWI, "spanning-tree vlan WORD priority <0-61440>", "Spanning Tree Subsystem|VLAN Switch Spanning Tree|vlan range, example: 1,3-5,7,9-11|Set the bridge priority for the spanning tree|bridge priority in increments of 4096", c_stp_prio, F_NO },
+    { CONF, SWI, "spanning-tree vlan WORD root primary", "Spanning Tree Subsystem|VLAN Switch Spanning Tree|vlan range, example: 1,3-5,7,9-11|Configure switch as root|Configure this switch as primary root for this spanning tree", c_stp_prio, F_NO },
+    { CONF, SWI, "spanning-tree vlan WORD root secondary", "Spanning Tree Subsystem|VLAN Switch Spanning Tree|vlan range, example: 1,3-5,7,9-11|Configure switch as root|Configure switch as secondary root", c_stp_prio, F_NO },
+    { CONF, SWI, "spanning-tree vlan WORD priority", "", c_stp_prio, F_ONLY_NO | F_HIDDEN },
+    { CONF, SWI, "spanning-tree portfast default", "Spanning Tree Subsystem|Spanning tree portfast options|Enable portfast by default on all access ports", c_stp_default, F_NO },
+    { CONF, SWI, "spanning-tree portfast bpduguard default", "Spanning Tree Subsystem|Spanning tree portfast options|Enable portfast bpdu guard on this switch|Enable bdpu guard by default on all portfast ports", c_stp_default, F_NO },
+    { CONF, SWI, "spanning-tree extend system-id", "Spanning Tree Subsystem|Spanning Tree 802.1t extensions|Extend 802.1D Bridge ID with VLAN ID", c_ignore, 0 },
+    { IFS, SWI, "spanning-tree portfast", "Spanning Tree Subsystem|Portfast options for the interface", c_stp_if, F_NO },
+    { IFS, SWI, "spanning-tree portfast disable", "Spanning Tree Subsystem|Portfast options for the interface|Disable portfast for this interface", c_stp_if, 0 },
+    { IFS, SWI, "spanning-tree bpduguard enable", "Spanning Tree Subsystem|Don't accept BPDUs on this interface|Enable BPDU guard for this interface", c_stp_if, F_NO },
+    { IFS, SWI, "spanning-tree bpduguard disable", "Spanning Tree Subsystem|Don't accept BPDUs on this interface|Disable BPDU guard for this interface", c_stp_if, 0 },
+    { IFS, SWI, "spanning-tree bpduguard", "", c_stp_if, F_ONLY_NO | F_HIDDEN },
+    { IFS, SWI, "spanning-tree cost <1-200000000>", "Spanning Tree Subsystem|Change an interface's spanning tree port path cost|port path cost", c_stp_if, F_NO },
+    { IFS, SWI, "spanning-tree cost", "", c_stp_if, F_ONLY_NO | F_HIDDEN },
+    { IFS, SWI, "spanning-tree port-priority <0-240>", "Spanning Tree Subsystem|Change an interface's spanning tree port priority|port priority in increments of 16", c_stp_if, F_NO },
+    { IFS, SWI, "spanning-tree port-priority", "", c_stp_if, F_ONLY_NO | F_HIDDEN },
+    { EXEC, SWI, "show spanning-tree", "Show running system information|Spanning tree topology", sh_stp, 0 },
+    { EXEC, SWI, "show spanning-tree vlan <1-4094>", "Show running system information|Spanning tree topology|VLAN Switch Spanning Trees|vlan range, example: 1,3-5,7,9-11", sh_stp, 0 },
+    { EXEC, SWI, "show spanning-tree summary", "Show running system information|Spanning tree topology|Summary of port states", sh_stp, 0 },
+
+    /* EtherChannel */
+    { IFS, SWI, "channel-group <1-6> mode active", "Etherchannel/port bundling configuration|Channel group number|Etherchannel Mode of the interface|Enable LACP unconditionally", c_channel_group, F_NO },
+    { IFS, SWI, "channel-group <1-6> mode passive", "Etherchannel/port bundling configuration|Channel group number|Etherchannel Mode of the interface|Enable LACP only if a LACP device is detected", c_channel_group, F_NO },
+    { IFS, SWI, "channel-group <1-6> mode on", "Etherchannel/port bundling configuration|Channel group number|Etherchannel Mode of the interface|Enable Etherchannel only", c_channel_group, F_NO },
+    { IFS, SWI, "channel-group <1-6> mode desirable", "Etherchannel/port bundling configuration|Channel group number|Etherchannel Mode of the interface|Enable PAgP unconditionally", c_channel_group, F_NO },
+    { IFS, SWI, "channel-group <1-6> mode auto", "Etherchannel/port bundling configuration|Channel group number|Etherchannel Mode of the interface|Enable PAgP only if a PAgP device is detected", c_channel_group, F_NO },
+    { IFS, SWI, "channel-group", "", c_channel_group, F_ONLY_NO | F_HIDDEN },
+    { EXEC, SWI, "show etherchannel summary", "Show running system information|EtherChannel information|One-line summary per channel-group", sh_ec_summary, 0 },
+
+    /* port security */
+    { IFS, SWI, "switchport port-security", "Set switching mode characteristics|Security related command", c_psec, F_NO },
+    { IFS, SWI, "switchport port-security maximum <1-132>", "Set switching mode characteristics|Security related command|Max secure addresses|Maximum addresses", c_psec, F_NO },
+    { IFS, SWI, "switchport port-security maximum", "", c_psec, F_ONLY_NO | F_HIDDEN },
+    { IFS, SWI, "switchport port-security violation protect", "Set switching mode characteristics|Security related command|Security violation mode|Security violation protect mode", c_psec, F_NO },
+    { IFS, SWI, "switchport port-security violation restrict", "Set switching mode characteristics|Security related command|Security violation mode|Security violation restrict mode", c_psec, F_NO },
+    { IFS, SWI, "switchport port-security violation shutdown", "Set switching mode characteristics|Security related command|Security violation mode|Security violation shutdown mode", c_psec, F_NO },
+    { IFS, SWI, "switchport port-security violation", "", c_psec, F_ONLY_NO | F_HIDDEN },
+    { IFS, SWI, "switchport port-security mac-address sticky", "Set switching mode characteristics|Security related command|Secure mac address|Configure dynamic secure addresses as sticky", c_psec, F_NO },
+    { IFS, SWI, "switchport port-security mac-address H.H.H", "Set switching mode characteristics|Security related command|Secure mac address|48 bit mac address", c_psec, F_NO },
+    { IFS, SWI, "switchport port-security mac-address sticky H.H.H", "Set switching mode characteristics|Security related command|Secure mac address|Configure dynamic secure addresses as sticky|48 bit mac address", c_psec, F_NO },
+    { EXEC, SWI, "show port-security", "Show running system information|Show secure port information", sh_psec, 0 },
+    { EXEC, SWI, "show port-security interface IF", "Show running system information|Show secure port information|Show secure interface|", sh_psec, 0 },
+    { EXEC, SWI, "show port-security address", "Show running system information|Show secure port information|Show secure address", sh_psec, 0 },
 
     /* OSPF */
     { CONF, RTR, "router ospf <1-65535>", "Enable a routing process|Open Shortest Path First (OSPF)|Process ID", c_router_ospf, F_NO },
@@ -1764,19 +1822,16 @@ static const char *NOSIM[] = {
     "U||show controllers|Interface controller status",
     "U||show debugging|State of each debugging option",
     "U||show dhcp|Dynamic Host Configuration Protocol status",
-    "U|S|show etherchannel|EtherChannel information",
     "U||show hosts|IP domain-name, lookup style, nameservers, and host table",
     "U||show inventory|Show the physical inventory",
     "U||show ipv6|IPv6 information",
     "U||show lldp|LLDP information",
     "U||show logging|Show the contents of logging buffers",
     "U||show ntp|Network time protocol",
-    "U|S|show port-security|Show secure port information",
     "U||show privilege|Show current privilege level",
     "U||show processes|Active process statistics",
     "U||show protocols|Active network routing protocols",
     "U||show sessions|Information about Telnet connections",
-    "U||show spanning-tree|Spanning tree topology",
     "U||show ssh|Status of SSH server connections",
     "U||show standby|Hot standby protocol information",
     "U||show tech-support|Show system information for Tech-Support",
@@ -1819,7 +1874,6 @@ static const char *NOSIM[] = {
     "C||ip tftp|tftp configuration commands",
     "I||bandwidth|Set bandwidth informational parameter",
     "I||cdp|CDP interface subcommands",
-    "I||channel-group|Etherchannel/port bundling configuration",
     "I||delay|Specify interface throughput delay",
     "I||ipv6|IPv6 interface subcommands",
     "I||keepalive|Enable keepalive",
@@ -1827,7 +1881,6 @@ static const char *NOSIM[] = {
     "I||mac-address|Manually set interface MAC address",
     "I||mtu|Set the interface Maximum Transmission Unit (MTU)",
     "I|R|standby|HSRP interface configuration commands",
-    "I|S|spanning-tree|Spanning Tree Subsystem",
     "I|S|storm-control|storm configuration",
     "I|S|mdix|Set Media Dependent Interface with Crossover",
     "I|R|ip admission|Apply Network Admission Control",
@@ -1836,7 +1889,6 @@ static const char *NOSIM[] = {
     "I||ip unreachables|Enable sending ICMP Unreachable messages",
     "I|S|switchport block|Disable forwarding of unknown uni/multi cast addresses",
     "I|S|switchport host|Set port host",
-    "I|S|switchport port-security|Security related command",
     "I|S|switchport priority|Set appliance 802.1p priority",
     "I|S|switchport protected|Configure an interface to be a protected port",
     "I|S|switchport voice|Voice appliance attributes",
