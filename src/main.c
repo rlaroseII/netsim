@@ -28,7 +28,7 @@ extern int net_quiet;
 
 static void usage(void)
 {
-    fputs("usage: netsim start [LAB] | load LAB | console DEV | exec DEV [COMMANDS]\n"
+    fputs("usage: netsim start [LAB] | load LAB | console DEV | exec [-e] DEV [COMMANDS]\n"
           "              diagram [--watch] [--color] | status | reset | stop | serve\n",
           stderr);
 }
@@ -71,6 +71,20 @@ static void send_all(int fd, const char *s, size_t n)
     }
 }
 
+static int last_reply_had_error;
+
+/* IOS saying a line was wrong */
+static int ios_error(const char *t)
+{
+    static const char *marks[] = { "% Invalid input", "% Incomplete command", "% Ambiguous command",
+                                   "% Unknown command", "% Unrecognized", "is not recognized as an internal",
+                                   NULL };
+    for (int i = 0; marks[i]; i++)
+        if (strstr(t, marks[i]))
+            return 1;
+    return 0;
+}
+
 /* send a request, print what comes back; returns 0 unless it starts with ERR */
 static int request(const char *line, const char *body, int quiet_ok)
 {
@@ -87,6 +101,7 @@ static int request(const char *line, const char *body, int quiet_ok)
     close(fd);
     const char *t = b.s ? b.s : "";
     int rc = 0;
+    last_reply_had_error = ios_error(t);
     if (!strncmp(t, "ERR ", 4)) {
         fprintf(stderr, "netsim: %s", t + 4);
         rc = 1;
@@ -293,6 +308,16 @@ int main(int argc, char **argv)
     if ((!strcmp(c, "console") || !strcmp(c, "con")) && argc == 3)
         return console(argv[2]);
     if (!strcmp(c, "exec") && argc >= 3) {
+        int strict = 0;
+        if (!strcmp(argv[2], "-e")) {
+            strict = 1;
+            argv++;
+            argc--;
+        }
+        if (argc < 3) {
+            usage();
+            return 2;
+        }
         Buf body = {0};
         if (argc > 3) {
             for (int i = 3; i < argc; i++) {
@@ -312,6 +337,8 @@ int main(int argc, char **argv)
         int rc = request(l.s, body.s ? body.s : "", 1);
         buf_free(&l);
         buf_free(&body);
+        if (strict && rc == 0 && last_reply_had_error)
+            rc = 1;
         return rc;
     }
     if (!strcmp(c, "diagram"))

@@ -113,6 +113,24 @@ char *diagram_text(int width, int color)
         }
         buf_free(&mid);
     }
+    /* how many cables leave each box downward with a bend: several make a bus */
+    int *bends = xcalloc((size_t)LAB.ndev, sizeof *bends);
+    for (int ai = 0; ai < LAB.ndev; ai++) {
+        Device *a = &LAB.devs[ai];
+        for (int ia = 0; ia < a->nif; ia++) {
+            Iface *f = &a->ifs[ia];
+            if (f->peer_dev < 0)
+                continue;
+            Device *b = &LAB.devs[f->peer_dev];
+            if (b->y <= a->y)
+                continue;
+            int acx = a->x + box_w(a) / 2, bcx = b->x + box_w(b) / 2;
+            int straight = acx == bcx || (b->x <= acx && acx < b->x + box_w(b)) ||
+                           (a->x <= bcx && bcx < a->x + box_w(a));
+            if (!straight)
+                bends[ai]++;
+        }
+    }
     /* cables */
     for (int ai = 0; ai < LAB.ndev; ai++) {
         Device *a = &LAB.devs[ai];
@@ -150,6 +168,18 @@ char *diagram_text(int width, int color)
                 vline(&g, bx, y1, y2, col);
                 text(&g, bx + 1, y1, tl, col, 0);
                 text(&g, bx + 1, y2, bl, col, 0);
+            } else if (bends[dev_index(top)] == 1) {
+                /* down, then into the side of the lower box */
+                int row = bot->y + 1;
+                int side = bx > tx ? bot->x - 1 : bot->x + box_w(bot);
+                vline(&g, tx, y1, row, col);
+                hline(&g, tx, side, row, col);
+                put(&g, tx, row, '+', col);
+                text(&g, tx + 1, y1, tl, col, 0);
+                if (*bl) {
+                    int lx = bx > tx ? side - (int)strlen(bl) : side + 1;
+                    text(&g, lx, row - 1, bl, col, 0);
+                }
             } else {
                 int my = (y1 + y2) / 2;
                 vline(&g, tx, y1, my, col);
@@ -167,6 +197,7 @@ char *diagram_text(int width, int color)
             }
         }
     }
+    free(bends);
     static const char *ansi[] = { "", "\033[32m", "\033[31m", "\033[1m", "\033[2m" };
     for (int y = 0; y < H; y++) {
         int end = W;
