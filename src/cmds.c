@@ -934,8 +934,13 @@ static int c_shutdown(Session *s, char **v, int n, int neg)
 {
     (void)v, (void)n;
     int l[MAX_IF], nl = targets(s, l);
-    for (int k = 0; k < nl; k++)
+    for (int k = 0; k < nl; k++) {
         D(s)->ifs[l[k]].shutdown = !neg;
+        D(s)->ifs[l[k]].errdis[0] = '\0';     /* shut, no shut: out of err-disabled */
+    }
+    if (neg)
+        for (int k = 0; k < nl; k++)
+            dhcp_router_if(D(s), l[k]);
     changed(s);
     return 0;
 }
@@ -970,9 +975,19 @@ static int c_ip_address(Session *s, char **v, int n, int neg)
     if (neg) {
         f->ip = f->mask = 0;
         f->ip_set = 0;
+        f->ip_dhcp = 0;
         changed(s);
         return 0;
     }
+    if (n == 3 && !strcmp(v[2], "dhcp")) {
+        f->ip = f->mask = 0;
+        f->ip_set = 0;
+        f->ip_dhcp = 1;
+        dhcp_router_if(d, s->cur_if);
+        changed(s);
+        return 0;
+    }
+    f->ip_dhcp = 0;
     if (f->kind == IF_SUB && !f->encap_vlan) {
         out(s, "\n% Configuring IP routing on a LAN subinterface is only allowed if that "
                "subinterface is already configured as part of an IEEE 802.10, IEEE 802.1Q, "
@@ -1558,6 +1573,33 @@ const Cmd CMDS[] = {
     { EXEC, RTR, "show ip nat statistics", "Show running system information|IP information|IP NAT information|Translation statistics", sh_nat_stats, 0 },
     { PRIV, RTR, "clear ip nat translation *", "Reset functions|IP|Clear NAT|Clear dynamic translation|Delete all dynamic translations", c_clear_nat, 0 },
 
+
+    /* DHCP */
+    { CONF, RTR, "ip dhcp excluded-address A.B.C.D", "Global IP configuration subcommands|Configure DHCP server and relay parameters|Prevent DHCP from assigning certain addresses|Low IP address", c_dhcp_excluded, F_NO },
+    { CONF, RTR, "ip dhcp excluded-address A.B.C.D A.B.C.D", "Global IP configuration subcommands|Configure DHCP server and relay parameters|Prevent DHCP from assigning certain addresses|Low IP address|High IP address", c_dhcp_excluded, F_NO },
+    { CONF, RTR, "ip dhcp pool WORD", "Global IP configuration subcommands|Configure DHCP server and relay parameters|Configure DHCP address pools|Pool name", c_dhcp_pool, F_NO },
+    { CONF, RTR, "service dhcp", "Modify use of network based services|Enable DHCP server and relay agent", c_service_dhcp, F_NO },
+    { MODE(M_DHCP), 0, "network A.B.C.D A.B.C.D", "Network number and mask|Network number in dotted-decimal notation|Network mask or prefix length", c_dhcp_network, F_NO },
+    { MODE(M_DHCP), 0, "network A.B.C.D WORD", "Network number and mask|Network number in dotted-decimal notation|", c_dhcp_network, F_HIDDEN },
+    { MODE(M_DHCP), 0, "network", "", c_dhcp_network, F_ONLY_NO | F_HIDDEN },
+    { MODE(M_DHCP), 0, "default-router A.B.C.D", "Default routers|Router's IP address", c_dhcp_router, F_NO },
+    { MODE(M_DHCP), 0, "default-router A.B.C.D A.B.C.D", "Default routers|Router's IP address|Router's IP address", c_dhcp_router, F_NO },
+    { MODE(M_DHCP), 0, "default-router", "", c_dhcp_router, F_ONLY_NO | F_HIDDEN },
+    { MODE(M_DHCP), 0, "dns-server A.B.C.D", "DNS servers|Server's name or IP address", c_dhcp_dns, F_NO },
+    { MODE(M_DHCP), 0, "dns-server A.B.C.D A.B.C.D", "DNS servers|Server's name or IP address|Server's name or IP address", c_dhcp_dns, F_NO },
+    { MODE(M_DHCP), 0, "dns-server", "", c_dhcp_dns, F_ONLY_NO | F_HIDDEN },
+    { MODE(M_DHCP), 0, "domain-name WORD", "Domain name|Domain name", c_dhcp_domain, F_NO },
+    { MODE(M_DHCP), 0, "domain-name", "", c_dhcp_domain, F_ONLY_NO | F_HIDDEN },
+    { MODE(M_DHCP), 0, "lease <0-365>", "Address lease time|Days", c_dhcp_lease, F_NO },
+    { MODE(M_DHCP), 0, "lease <0-365> <0-23>", "Address lease time|Days|Hours", c_dhcp_lease, 0 },
+    { MODE(M_DHCP), 0, "lease infinite", "Address lease time|Infinite lease", c_dhcp_lease, 0 },
+    { MODE(M_DHCP), 0, "exit", "Exit from DHCP pool configuration mode", c_exit, 0 },
+    { IFS, 0, "ip helper-address A.B.C.D", "Interface Internet Protocol config commands|Specify a destination address for UDP broadcasts|IP destination address", c_helper, F_NO },
+    { IFS, RTR, "ip address dhcp", "Interface Internet Protocol config commands|Set the IP address of an interface|IP Address negotiated via DHCP", c_ip_address, 0 },
+    { PRIV, RTR, "clear ip dhcp binding *", "Reset functions|IP|Delete items from the DHCP database|DHCP address bindings|Clear all automatic bindings", c_clear_dhcp, 0 },
+    { EXEC, RTR, "show ip dhcp binding", "Show running system information|IP information|Show items in the DHCP database|DHCP address bindings", sh_dhcp_binding, 0 },
+    { EXEC, RTR, "show ip dhcp pool", "Show running system information|IP information|Show items in the DHCP database|DHCP pools information", sh_dhcp_pool, 0 },
+
     /* OSPF */
     { CONF, RTR, "router ospf <1-65535>", "Enable a routing process|Open Shortest Path First (OSPF)|Process ID", c_router_ospf, F_NO },
     { RTRM, 0, "router-id A.B.C.D", "router-id for this OSPF process (in IP address format)|OSPF router-id in IP address format", c_router_id, F_NO },
@@ -1742,7 +1784,6 @@ static const char *NOSIM[] = {
     "U||show users|Display information about terminal lines",
     "U|S|show vtp|VTP information",
     "U||show ip bgp|BGP information",
-    "U||show ip dhcp|Show items in the DHCP database",
     "U||show ip eigrp|IP-EIGRP show commands",
     "U||show ip rip|IP RIP show commands",
     "U||show ip ssh|Information on SSH",
@@ -1769,7 +1810,6 @@ static const char *NOSIM[] = {
     "C||snmp-server|Modify SNMP engine parameters",
     "C||username|Establish User Name Authentication",
     "C|S|vtp|Configure global VTP state",
-    "C||ip dhcp|Configure DHCP server and relay parameters",
     "C||ip ftp|FTP configuration commands",
     "C||ip host|Add an entry to the ip hostname table",
     "C||ip name-server|Specify address of name server to use",
@@ -1791,7 +1831,6 @@ static const char *NOSIM[] = {
     "I|S|storm-control|storm configuration",
     "I|S|mdix|Set Media Dependent Interface with Crossover",
     "I|R|ip admission|Apply Network Admission Control",
-    "I||ip helper-address|Specify a destination address for UDP broadcasts",
     "I||ip proxy-arp|Enable proxy ARP",
     "I||ip redirects|Enable sending ICMP Redirect messages",
     "I||ip unreachables|Enable sending ICMP Unreachable messages",

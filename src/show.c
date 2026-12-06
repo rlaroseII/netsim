@@ -131,7 +131,9 @@ static void iface_text(Buf *b, const Device *d, int i)
     }
     if (f->kind == IF_SUB && f->encap_vlan)
         buf_printf(b, " encapsulation dot1Q %d%s\n", f->encap_vlan, f->encap_native ? " native" : "");
-    if (f->ip_set) {
+    if (f->ip_dhcp) {
+        buf_adds(b, " ip address dhcp\n");
+    } else if (f->ip_set) {
         char ip[16], m[16];
         ip_str(f->ip, ip);
         ip_str(f->mask, m);
@@ -181,6 +183,9 @@ char *config_text(Device *d)
         buf_adds(&b, "!\n");
     }
     buf_adds(&b, "no aaa new-model\n");
+    if (d->nexcl || d->npools || d->dhcp_service_off)
+        buf_adds(&b, "!\n");
+    dhcp_config_text(&b, d);
     if (sw)
         buf_adds(&b, "system mtu routing 1500\n");
     buf_adds(&b, "!\n");
@@ -321,7 +326,7 @@ int sh_ip_int_brief(Session *s, char **v, int n, int neg)
             char ip[16] = "unassigned";
             if (f->ip_set)
                 ip_str(f->ip, ip);
-            const char *m = f->ip_set == 2 ? "NVRAM" : f->ip_set ? "manual" : "unset";
+            const char *m = f->ip_set == 3 ? "DHCP" : f->ip_set == 2 ? "NVRAM" : f->ip_set ? "manual" : f->ip_dhcp ? "DHCP" : "unset";
             outf(s, "%-*s %-15s %-3s %-6s %-21s %-8s\n", w, f->name, ip, "YES", m, status_str(d, i),
                  if_up(d, i) ? "up" : "down");
         }

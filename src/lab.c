@@ -130,6 +130,8 @@ void dev_reset_config(Device *d)
         f->acl_in[0] = f->acl_out[0] = '\0';
         f->nat = 0;
         memset(f->helper, 0, sizeof f->helper);
+        f->ip_dhcp = 0;
+        f->errdis[0] = '\0';
         if (f->kind == IF_SUB || f->kind == IF_LOOP || (f->kind == IF_SVI && strcmp(f->name, "Vlan1")))
             f->exists = 0;
         f->shutdown = (f->kind == IF_PHYS && d->type == DEV_ROUTER) || f->kind == IF_SVI;
@@ -141,6 +143,7 @@ void dev_reset_config(Device *d)
     memset(&d->ospf, 0, sizeof d->ospf);
     acl_free_all(d);
     nat_free_all(d);
+    dhcp_free_all(d);
     d->ssh_keys = 0;
     d->default_gw = 0;
     d->ip_routing = d->type == DEV_ROUTER;
@@ -388,6 +391,8 @@ int lab_load(const char *path, char *err, size_t errlen)
                         }
                     }
                     k++;
+                } else if (!strcmp(tok[k], "dhcp") && type == DEV_PC) {
+                    d->dhcp = 1;
                 } else if (!strcmp(tok[k], "gw") && k + 1 < nt && type == DEV_PC) {
                     if (ip_parse(tok[k + 1], &d->default_gw) < 0) {
                         rc = fail(err, errlen, ln, "not an address", tok[k + 1]);
@@ -449,6 +454,8 @@ int lab_load(const char *path, char *err, size_t errlen)
         LAB.name = xstrdup("lab");
     for (int i = 0; i < LAB.ndev; i++)
         LAB.devs[i].config_changed = 0;
+    if (rc == 0)
+        dhcp_lab_start();
     return rc;
 }
 

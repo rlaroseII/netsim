@@ -103,6 +103,24 @@ int sh_nat_xlate(Session *, char **, int, int);
 int sh_nat_stats(Session *, char **, int, int);
 int c_clear_nat(Session *, char **, int, int);
 
+/* dhcp.c */
+int c_dhcp_excluded(Session *, char **, int, int);
+int c_dhcp_pool(Session *, char **, int, int);
+int c_dhcp_network(Session *, char **, int, int);
+int c_dhcp_router(Session *, char **, int, int);
+int c_dhcp_dns(Session *, char **, int, int);
+int c_dhcp_domain(Session *, char **, int, int);
+int c_dhcp_lease(Session *, char **, int, int);
+int c_helper(Session *, char **, int, int);
+int c_service_dhcp(Session *, char **, int, int);
+int c_clear_dhcp(Session *, char **, int, int);
+int sh_dhcp_binding(Session *, char **, int, int);
+int sh_dhcp_pool(Session *, char **, int, int);
+void dhcp_router_if(Device *d, int i);
+void dhcp_config_text(Buf *b, const Device *d);
+void pc_dhcp_renew(Session *s);
+void pc_dhcp_release(Session *s);
+
 /* cmds.c */
 void do_reload(Device *d);
 void sess_reload_notice(Device *d);

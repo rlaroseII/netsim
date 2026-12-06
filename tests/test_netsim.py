@@ -820,6 +820,90 @@ class Nat(unittest.TestCase):
         self.assertNotIn('bytes=32', ex('PC2', 'ping 198.51.100.10'))
 
 
+DHCP_LAB = """lab dhcp
+device R1 router at 16 0
+device R2 router at 40 0
+device SW1 switch at 15 7
+device PC1 pc at 2 14 dhcp
+device PC2 pc at 28 14 dhcp
+device PC9 pc at 54 7 dhcp
+link R1 Gi0/0 SW1 Gi0/1
+link SW1 Fa0/1 PC1 eth0
+link SW1 Fa0/2 PC2 eth0
+link R1 Gi0/1 R2 Gi0/1
+link R2 Gi0/2 PC9 eth0
+config R1
+hostname R1
+interface GigabitEthernet0/0
+ ip address 192.168.1.1 255.255.255.0
+ no shutdown
+interface GigabitEthernet0/1
+ ip address 10.0.12.1 255.255.255.252
+ no shutdown
+ip route 192.168.9.0 255.255.255.0 10.0.12.2
+end
+config R2
+hostname R2
+interface GigabitEthernet0/1
+ ip address 10.0.12.2 255.255.255.252
+ no shutdown
+interface GigabitEthernet0/2
+ ip address 192.168.9.1 255.255.255.0
+ no shutdown
+ip route 192.168.1.0 255.255.255.0 10.0.12.1
+end
+"""
+
+POOLS = ('conf t', 'ip dhcp excluded-address 192.168.1.1 192.168.1.10', 'ip dhcp pool LAN',
+         'network 192.168.1.0 255.255.255.0', 'default-router 192.168.1.1', 'dns-server 8.8.8.8',
+         'ip dhcp pool FAR', 'network 192.168.9.0 255.255.255.0', 'default-router 192.168.9.1')
+
+
+class Dhcp(unittest.TestCase):
+
+    def setUp(self):
+        lab(DHCP_LAB)
+
+    def test_no_server(self):
+        out = ex('PC1', 'ipconfig /renew')
+        self.assertIn('unable to contact your DHCP server. Request has timed out.', out)
+        self.assertIn('Autoconfiguration IPv4 Address. . : 169.254.', ex('PC1', 'ipconfig'))
+
+    def test_server_and_exclusions(self):
+        ex('R1', *POOLS)
+        out = ex('PC1', 'ipconfig /renew')
+        self.assertIn('IPv4 Address. . . . . . . . . . . : 192.168.1.11\n', out)
+        self.assertIn('Default Gateway . . . . . . . . . : 192.168.1.1\n', out)
+        self.assertIn('bytes=32', ex('PC1', 'ping 192.168.1.1'))
+        out = ex('R1', 'show ip dhcp binding')
+        self.assertRegex(out, r'192\.168\.1\.11 +01[0-9a-f]{2}\.[0-9a-f]{4}\.[0-9a-f]{4}\.[0-9a-f]{2} +.* Automatic  Active     GigabitEthernet0/0')
+        run = ex('R1', 'show running-config')
+        self.assertIn('ip dhcp excluded-address 192.168.1.1 192.168.1.10\n', run)
+        self.assertIn('ip dhcp pool LAN\n network 192.168.1.0 255.255.255.0\n default-router 192.168.1.1 \n'
+                      ' dns-server 8.8.8.8 \n', run)
+
+    def test_relay(self):
+        ex('R1', *POOLS)
+        self.assertIn('unable to contact', ex('PC9', 'ipconfig /renew'))
+        ex('R2', 'conf t', 'int g0/2', 'ip helper-address 10.0.12.1')
+        out = ex('PC9', 'ipconfig /renew', 'ipconfig /all')
+        self.assertIn('IPv4 Address. . . . . . . . . . . : 192.168.9.2', out)
+        self.assertIn('DHCP Server . . . . . . . . . . . : 10.0.12.1', out)
+
+    def test_release(self):
+        ex('R1', *POOLS)
+        ex('PC1', 'ipconfig /renew')
+        ex('PC1', 'ipconfig /release')
+        self.assertNotIn('192.168.1.11', ex('R1', 'show ip dhcp binding'))
+
+    def test_router_client(self):
+        ex('R1', *POOLS[:1], 'ip dhcp pool WAN', 'network 10.0.12.0 255.255.255.252', 'default-router 10.0.12.1')
+        ex('R2', 'conf t', 'int g0/1', 'no ip address', 'ip address dhcp')
+        out = ex('R2', 'show ip interface brief', 'show ip route')
+        self.assertRegex(out, r'GigabitEthernet0/1 +10\.0\.12\.2 +YES DHCP ')
+        self.assertIn('S*    0.0.0.0/0 [254/0] via 10.0.12.1', out)
+
+
 class Diagram(unittest.TestCase):
 
     def test_draws(self):

@@ -55,8 +55,8 @@ static void ipconfig(Session *s, int all)
         dash_mac(f->mac, mac);
         out(s, "   Description . . . . . . . . . . . : Intel(R) 82574L Gigabit Network Connection\n");
         outf(s, "   Physical Address. . . . . . . . . : %s\n", mac);
-        out(s, "   DHCP Enabled. . . . . . . . . . . : No\n"
-               "   Autoconfiguration Enabled . . . . : Yes\n");
+        outf(s, "   DHCP Enabled. . . . . . . . . . . : %s\n"
+                "   Autoconfiguration Enabled . . . . : Yes\n", d->dhcp ? "Yes" : "No");
     }
     if (f->ip_set) {
         ip_str(f->ip, ip);
@@ -73,8 +73,23 @@ static void ipconfig(Session *s, int all)
     if (d->default_gw)
         ip_str(d->default_gw, gw);
     outf(s, "   Default Gateway . . . . . . . . . : %s\n", gw);
+    if (all && d->dhcp && d->dhcp_server) {
+        char t1[64], t2[64], sv[16];
+        struct tm tm;
+        time_t got = d->lease_got, exp = d->lease_got + 86400;
+        localtime_r(&got, &tm);
+        strftime(t1, sizeof t1, "%A, %B %e, %Y %I:%M:%S %p", &tm);
+        localtime_r(&exp, &tm);
+        strftime(t2, sizeof t2, "%A, %B %e, %Y %I:%M:%S %p", &tm);
+        ip_str(d->dhcp_server, sv);
+        outf(s, "   Lease Obtained. . . . . . . . . . : %s\n   Lease Expires . . . . . . . . . . : %s\n", t1, t2);
+        outf(s, "   DHCP Server . . . . . . . . . . . : %s\n", sv);
+    }
     if (all) {
-        outf(s, "   DNS Servers . . . . . . . . . . . : %s\n", d->pc_dns ? d->pc_dns : "");
+        char dn[16] = "";
+        if (d->dhcp && d->dhcp_dns)
+            ip_str(d->dhcp_dns, dn);
+        outf(s, "   DNS Servers . . . . . . . . . . . : %s\n", dn[0] ? dn : d->pc_dns ? d->pc_dns : "");
         out(s, "   NetBIOS over Tcpip. . . . . . . . : Enabled\n");
     }
     out(s, "\n");
@@ -269,8 +284,23 @@ static void netsh(Session *s, char **t, int n)
     for (int i = 0; i < n; i++) {
         if (!strcasecmp(t[i], "static"))
             st = i;
-        if (!strcasecmp(t[i], "dhcp")) {
-            out(s, "DHCP is not available in this lab: set a static address.\n\n");
+        if (!strcasecmp(t[i], "dhcp") || !strcasecmp(t[i], "source=dhcp")) {
+            d->dhcp = 1;
+            d->ifs[0].ip = d->ifs[0].mask = 0;
+            d->ifs[0].ip_set = 0;
+            d->default_gw = 0;
+            uint32_t ip, mask, gw, dns, srv;
+            if (dhcp_request(d, 0, &ip, &mask, &gw, &dns, &srv) == 0) {
+                d->ifs[0].ip = ip;
+                d->ifs[0].mask = mask;
+                d->ifs[0].ip_set = 1;
+                d->default_gw = gw;
+                d->dhcp_server = srv;
+                d->dhcp_dns = dns;
+                d->lease_got = time(NULL);
+            }
+            lab_changed();
+            out(s, "\n");
             return;
         }
     }
@@ -290,6 +320,7 @@ static void netsh(Session *s, char **t, int n)
     d->ifs[0].mask = mask;
     d->ifs[0].ip_set = 1;
     d->default_gw = gw;
+    d->dhcp = 0;
     d->narp = 0;
     lab_changed();
     out(s, "\n");
@@ -309,8 +340,10 @@ void pc_run_line(Session *s, const char *line)
     if (!strcasecmp(t[0], "ipconfig")) {
         if (n > 1 && !strcasecmp(t[1], "/all"))
             ipconfig(s, 1);
-        else if (n > 1 && (!strcasecmp(t[1], "/release") || !strcasecmp(t[1], "/renew")))
-            out(s, "\nWindows IP Configuration\n\nThe operation failed as no adapter is in the state permissible for this operation.\n");
+        else if (n > 1 && !strcasecmp(t[1], "/renew"))
+            pc_dhcp_renew(s);
+        else if (n > 1 && !strcasecmp(t[1], "/release"))
+            pc_dhcp_release(s);
         else
             ipconfig(s, 0);
     } else if (!strcasecmp(t[0], "ping")) {

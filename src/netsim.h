@@ -83,6 +83,8 @@ typedef struct {
     char acl_in[32], acl_out[32];   /* ip access-group NAME in/out ("": none) */
     int nat;                /* 0, NAT_INSIDE, NAT_OUTSIDE */
     char helper[4][16];     /* ip helper-address (as typed) */
+    int ip_dhcp;            /* ip address dhcp */
+    char errdis[24];        /* err-disabled: the cause ("": not) */
 } Iface;
 
 enum { NAT_INSIDE = 1, NAT_OUTSIDE = 2 };
@@ -153,6 +155,28 @@ typedef struct {
     int is_static;
     time_t created, used;
 } NatXlate;
+
+/* DHCP: a router's server */
+typedef struct {
+    char name[32];
+    uint32_t net, mask;
+    uint32_t gw[4], dns[4];
+    int ngw, ndns;
+    char domain[64];
+    int lease_days, lease_hours;
+} DhcpPool;
+
+typedef struct {
+    uint32_t lo, hi;
+} DhcpExcl;
+
+typedef struct {
+    uint32_t ip;
+    uint8_t mac[6];
+    int ifidx;
+    time_t when;
+    char pool[32];
+} DhcpBind;
 
 /* OSPF: one process per router (the CCNA's) */
 typedef struct {
@@ -253,6 +277,18 @@ struct Device {
     int svc[16][2];
     int nsvc;
     int ssh_keys;           /* crypto key generate rsa: the modulus (0: none) */
+    DhcpPool *pools;
+    int npools;
+    DhcpExcl *excl;
+    int nexcl;
+    DhcpBind *binds;
+    int nbinds;
+    int dhcp_service_off;   /* no service dhcp */
+    /* a PC (or a router interface) that asks DHCP */
+    int dhcp;
+    uint32_t dhcp_server, dhcp_dns;
+    time_t lease_got;
+    uint32_t dhcp_gw;       /* a router's: from its server (the S* route, distance 254) */
     /* a PC's own */
     char *pc_dns;
     /* what was typed, for show history: kept per session */
@@ -324,12 +360,19 @@ int static_default(const Device *d);        /* a usable static default route */
 int segment_peers(Device *d, int i, int *pdev, int *pif, int max);
 
 /* acl.c */
+int acl_check(Device *d, int ifidx, int out, const Packet *p);   /* an interface's list: 1 let through */
 Acl *acl_find(Device *d, const char *name);
 int acl_match(Device *d, const char *name, const Packet *p, int count);   /* 1 permit, 0 deny, -1 no such list */
 void acl_free_all(Device *d);
 void nat_free_all(Device *d);
 const char *port_name(int proto, int port);
 int port_parse(int proto, const char *s);
+
+/* dhcp.c */
+void dhcp_free_all(Device *d);
+/* ask for an address out of interface i of d: 0 got one */
+int dhcp_request(Device *d, int i, uint32_t *ip, uint32_t *mask, uint32_t *gw, uint32_t *dns, uint32_t *server);
+void dhcp_lab_start(void);  /* DHCP PCs ask when the lab loads */
 
 /* ospf.c */
 int ospf_enabled_if(const Device *d, int i, long *area);   /* 1: OSPF runs on it */

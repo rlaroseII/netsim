@@ -368,6 +368,16 @@ static int rib_x(const Device *d, Rt *out, int max, int with_ospf)
                  .ad = r->ad, .code = 'S', .cand = r->mask == 0 };
         n = rib_add(out, n, max, &x);
     }
+    if (d->dhcp_gw) {
+        /* the default route DHCP gave a router */
+        for (int i = 0; i < d->nif; i++)
+            if (d->ifs[i].exists && d->ifs[i].ip_set == 3 && if_up(d, i) &&
+                (d->dhcp_gw & d->ifs[i].mask) == (d->ifs[i].ip & d->ifs[i].mask)) {
+                Rt x = { .net = 0, .mask = 0, .nh = d->dhcp_gw, .ifidx = -1, .ad = 254, .code = 'S', .cand = 1 };
+                n = rib_add(out, n, max, &x);
+                break;
+            }
+    }
     if (with_ospf && d->ospf.pid) {
         Rt o[128];
         int no = ospf_routes(d, o, 128);
