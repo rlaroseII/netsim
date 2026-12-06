@@ -60,9 +60,14 @@ static const char *cdp_ifname(const char *name, char *buf)
 
 /* --- running-config -------------------------------------------------------------------------------- */
 
+void acl_config_text(Buf *b, const Device *d);
+void nat_config_text(Buf *b, const Device *d);
+
 static void line_text(Buf *b, const Device *d, const Line *l, const char *head, int vty_default_login)
 {
     buf_printf(b, "%s\n", head);
+    if (l->access_class[0])
+        buf_printf(b, " access-class %s in\n", l->access_class);
     if (l->exec_timeout_min != 10 || l->exec_timeout_sec)
         buf_printf(b, " exec-timeout %d %d\n", l->exec_timeout_min, l->exec_timeout_sec);
     if (l->password) {
@@ -133,6 +138,14 @@ static void iface_text(Buf *b, const Device *d, int i)
         buf_printf(b, " ip address %s %s\n", ip, m);
     } else
         buf_adds(b, " no ip address\n");
+    for (int k = 0; k < 4 && f->helper[k][0]; k++)
+        buf_printf(b, " ip helper-address %s\n", f->helper[k]);
+    if (f->acl_in[0])
+        buf_printf(b, " ip access-group %s in\n", f->acl_in);
+    if (f->acl_out[0])
+        buf_printf(b, " ip access-group %s out\n", f->acl_out);
+    if (f->nat)
+        buf_printf(b, " ip nat %s\n", f->nat == NAT_INSIDE ? "inside" : "outside");
     ospf_if_text(b, d, i);
     if (f->shutdown)
         buf_adds(b, " shutdown\n");
@@ -203,9 +216,14 @@ char *config_text(Device *d)
             buf_printf(&b, "ip default-gateway %s\n", g);
         }
         buf_adds(&b, "ip http server\nip http secure-server\n!\n");
+        if (d->nacl) {
+            acl_config_text(&b, d);
+            buf_adds(&b, "!\n");
+        }
     } else {
         ospf_text(&b, d);
         buf_adds(&b, "ip forward-protocol nd\n!\nno ip http server\nno ip http secure-server\n!\n");
+        nat_config_text(&b, d);
         for (int i = 0; i < d->nroutes; i++) {
             const StaticRoute *r = &d->routes[i];
             char n[16], m[16], h[16];
@@ -221,8 +239,12 @@ char *config_text(Device *d)
                 buf_printf(&b, " %d", r->ad);
             buf_adds(&b, "\n");
         }
-        if (d->nroutes)
+        if (d->nroutes || d->nnat_rules || d->nnat_static || d->nnat_pools)
             buf_adds(&b, "!\n");
+        if (d->nacl) {
+            acl_config_text(&b, d);
+            buf_adds(&b, "!\n");
+        }
         buf_adds(&b, "control-plane\n!\n");
     }
     if (d->banner_motd)

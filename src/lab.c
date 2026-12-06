@@ -139,6 +139,9 @@ void dev_reset_config(Device *d)
     d->nroutes = 0;
     free(d->ospf.nets);
     memset(&d->ospf, 0, sizeof d->ospf);
+    acl_free_all(d);
+    nat_free_all(d);
+    d->ssh_keys = 0;
     d->default_gw = 0;
     d->ip_routing = d->type == DEV_ROUTER;
     free(d->enable_secret);
@@ -350,6 +353,40 @@ int lab_load(const char *path, char *err, size_t errlen)
                     d->ifs[0].ip = ip;
                     d->ifs[0].mask = len_mask(atoi(slash + 1));
                     d->ifs[0].ip_set = 1;
+                    k++;
+                } else if (!strcmp(tok[k], "serve") && k + 1 < nt && type == DEV_PC) {
+                    /* serve http,dns,tcp/8080 */
+                    char *list = tok[k + 1], *sv;
+                    for (char *w = strtok_r(list, ",", &sv); w; w = strtok_r(NULL, ",", &sv)) {
+                        static const struct { const char *n; int p1, port1, p2, port2; } S[] = {
+                            { "http", 6, 80, 0, 0 }, { "https", 6, 443, 0, 0 }, { "dns", 17, 53, 6, 53 },
+                            { "ftp", 6, 21, 0, 0 }, { "ssh", 6, 22, 0, 0 }, { "telnet", 6, 23, 0, 0 },
+                            { "tftp", 17, 69, 0, 0 }, { "syslog", 17, 514, 0, 0 }, { "ntp", 17, 123, 0, 0 },
+                            { "smtp", 6, 25, 0, 0 } };
+                        int done = 0;
+                        for (size_t z = 0; z < sizeof S / sizeof *S; z++)
+                            if (!strcmp(w, S[z].n) && d->nsvc < 15) {
+                                d->svc[d->nsvc][0] = S[z].p1;
+                                d->svc[d->nsvc++][1] = S[z].port1;
+                                if (S[z].p2) {
+                                    d->svc[d->nsvc][0] = S[z].p2;
+                                    d->svc[d->nsvc++][1] = S[z].port2;
+                                }
+                                done = 1;
+                            }
+                        int port;
+                        if (!done && (sscanf(w, "tcp/%d", &port) == 1 || sscanf(w, "udp/%d", &port) == 1) &&
+                            d->nsvc < 16) {
+                            d->svc[d->nsvc][0] = w[0] == 't' ? 6 : 17;
+                            d->svc[d->nsvc++][1] = port;
+                            done = 1;
+                        }
+                        if (!done) {
+                            rc = fail(err, errlen, ln, "a service is http, https, dns, ftp, ssh, telnet, tftp, "
+                                      "syslog, ntp, smtp, or tcp/N or udp/N", w);
+                            break;
+                        }
+                    }
                     k++;
                 } else if (!strcmp(tok[k], "gw") && k + 1 < nt && type == DEV_PC) {
                     if (ip_parse(tok[k + 1], &d->default_gw) < 0) {

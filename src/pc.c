@@ -115,7 +115,8 @@ static void ping(Session *s, const char *target, int count)
         } else if (r.unreachable) {
             char f[16];
             ip_str(r.from, f);
-            outf(s, "Reply from %s: Destination host unreachable.\n", f);
+            /* an access list's "administratively prohibited": Windows says net unreachable */
+            outf(s, "Reply from %s: Destination %s unreachable.\n", f, r.admin ? "net" : "host");
             recv++;
         } else if (r.src_arp_fail) {
             outf(s, "Reply from %s: Destination host unreachable.\n", own);
@@ -193,6 +194,71 @@ static void arp_a(Session *s)
     uint32_t bc = d->ifs[0].ip | ~d->ifs[0].mask;
     ip_str(bc, ip);
     outf(s, "  %-21s %-21s %-10s\n", ip, "ff-ff-ff-ff-ff-ff", "static");
+}
+
+/* curl http://IP[:port]/ : a web server answers with a line saying who it is */
+static void curl(Session *s, const char *url)
+{
+    if (!url) {
+        out(s, "curl: try 'curl --help' for more information\n");
+        return;
+    }
+    const char *h = url;
+    int https = 0;
+    if (!strncasecmp(h, "http://", 7))
+        h += 7;
+    else if (!strncasecmp(h, "https://", 8)) {
+        h += 8;
+        https = 1;
+    }
+    char host[64];
+    size_t l = strcspn(h, ":/");
+    snprintf(host, sizeof host, "%.*s", (int)l, h);
+    int port = https ? 443 : 80;
+    if (h[l] == ':')
+        port = atoi(h + l + 1);
+    uint32_t ip;
+    if (ip_parse(host, &ip) < 0) {
+        outf(s, "curl: (6) Could not resolve host: %s\n", host);
+        return;
+    }
+    if (!s->dev->ifs[0].ip_set || !if_link_up(s->dev, 0)) {
+        outf(s, "curl: (7) Failed to connect to %s port %d after 0 ms: Couldn't connect to server\n", host, port);
+        return;
+    }
+    PingResult r;
+    int st = net_connect(s->dev, ip, P_TCP, port, &r);
+    if (st == 0) {
+        Device *who = NULL;
+        for (int i = 0; i < LAB.ndev; i++)
+            for (int k = 0; k < LAB.devs[i].nif; k++)
+                if (LAB.devs[i].ifs[k].ip_set && LAB.devs[i].ifs[k].ip == ip)
+                    who = &LAB.devs[i];
+        outf(s, "served by %s\n", who ? who->name : host);
+    } else if (st == 1 || st == 2)
+        outf(s, "curl: (7) Failed to connect to %s port %d after %d ms: Couldn't connect to server\n", host, port,
+             st == 1 ? 3 : 15);
+    else
+        outf(s, "curl: (28) Failed to connect to %s port %d after 21046 ms: Timed out\n", host, port);
+}
+
+/* telnet IP [port]: whether the connection opens (the session itself: a router's, in netsim console) */
+static void tcp_open(Session *s, const char *host, int port)
+{
+    uint32_t ip;
+    if (!host || ip_parse(host, &ip) < 0) {
+        outf(s, "Connecting To %s...Could not open connection to the host, on port %d: Connect failed\n",
+             host ? host : "", port);
+        return;
+    }
+    outf(s, "Connecting To %s...", host);
+    PingResult r;
+    int st = net_connect(s->dev, ip, P_TCP, port, &r);
+    if (st == 0)
+        outf(s, "\n(netsim: connected to %s port %d; this PC's telnet does not go further: "
+                "use a device's own console)\n", host, port);
+    else
+        outf(s, "Could not open connection to the host, on port %d: Connect failed\n", port);
 }
 
 /* netsh interface ipv4 set address name="Ethernet0" static IP MASK [GW] */
@@ -276,6 +342,10 @@ void pc_run_line(Session *s, const char *line)
         } else
             out(s, "\nDisplays and modifies the IP-to-Physical address translation tables used by\n"
                    "address resolution protocol (ARP).\n\nARP -a [inet_addr]\nARP -d inet_addr\n\n");
+    } else if (!strcasecmp(t[0], "curl") || !strcasecmp(t[0], "curl.exe")) {
+        curl(s, n > 1 ? t[n - 1] : NULL);
+    } else if (!strcasecmp(t[0], "telnet")) {
+        tcp_open(s, n > 1 ? t[1] : NULL, n > 2 ? atoi(t[2]) : 23);
     } else if (!strcasecmp(t[0], "netsh")) {
         netsh(s, t, n);
     } else if (!strcasecmp(t[0], "hostname")) {

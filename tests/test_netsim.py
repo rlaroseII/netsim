@@ -693,6 +693,133 @@ class OspfPaths(unittest.TestCase):
             c.close()
 
 
+NAT_LAB = """lab nat
+device R1 router at 16 0
+device ISP router at 40 0
+device SW1 switch at 15 7
+device PC1 pc at 2 14 ip 192.168.1.10/24 gw 192.168.1.1
+device PC2 pc at 28 14 ip 192.168.1.20/24 gw 192.168.1.1
+device WEB pc at 54 7 ip 198.51.100.10/24 gw 198.51.100.1 serve http,dns
+link R1 Gi0/0 SW1 Gi0/1
+link SW1 Fa0/1 PC1 eth0
+link SW1 Fa0/2 PC2 eth0
+link R1 Gi0/1 ISP Gi0/1
+link ISP Gi0/2 WEB eth0
+config R1
+hostname R1
+interface GigabitEthernet0/0
+ ip address 192.168.1.1 255.255.255.0
+ no shutdown
+interface GigabitEthernet0/1
+ ip address 203.0.113.2 255.255.255.252
+ no shutdown
+ip route 0.0.0.0 0.0.0.0 203.0.113.1
+end
+config ISP
+hostname ISP
+interface GigabitEthernet0/1
+ ip address 203.0.113.1 255.255.255.252
+ no shutdown
+interface GigabitEthernet0/2
+ ip address 198.51.100.1 255.255.255.0
+ no shutdown
+end
+"""
+
+
+class Acls(unittest.TestCase):
+
+    def setUp(self):
+        lab(NAT_LAB)
+        ex('ISP', 'conf t', 'ip route 192.168.1.0 255.255.255.0 203.0.113.2')
+
+    def test_standard(self):
+        ex('R1', 'conf t', 'access-list 10 deny host 192.168.1.20', 'access-list 10 permit any',
+           'int g0/1', 'ip access-group 10 out')
+        self.assertIn('bytes=32', ex('PC1', 'ping 198.51.100.10'))
+        out = ex('PC2', 'ping 198.51.100.10')
+        self.assertIn('Reply from 192.168.1.1: Destination net unreachable.', out)
+        out = ex('R1', 'show access-lists')
+        self.assertIn('Standard IP access list 10\n    10 deny   192.168.1.20 (4 matches)\n    20 permit any', out)
+
+    def test_wildcard_is_masked(self):
+        ex('R1', 'conf t', 'access-list 5 permit 192.168.1.77 0.0.0.255')
+        self.assertIn('access-list 5 permit 192.168.1.0 0.0.0.255\n', ex('R1', 'show running-config'))
+        self.assertIn('    10 permit 192.168.1.0, wildcard bits 0.0.0.255', ex('R1', 'show access-lists 5'))
+
+    def test_extended_named(self):
+        ex('R1', 'conf t', 'ip access-list extended NOWEB', 'deny tcp 192.168.1.0 0.0.0.255 any eq 80',
+           'permit ip any any', 'int g0/0', 'ip access-group NOWEB in')
+        self.assertIn('Failed to connect to 198.51.100.10 port 80', ex('PC1', 'curl http://198.51.100.10/'))
+        self.assertIn('bytes=32', ex('PC1', 'ping 198.51.100.10'))
+        out = ex('R1', 'show ip access-lists NOWEB')
+        self.assertIn('Extended IP access list NOWEB\n    10 deny tcp 192.168.1.0 0.0.0.255 any eq www (', out)
+        run = ex('R1', 'show running-config')
+        self.assertIn('ip access-list extended NOWEB\n deny tcp 192.168.1.0 0.0.0.255 any eq www\n permit ip any any\n', run)
+        self.assertIn(' ip access-group NOWEB in\n', run)
+
+    def test_sequence_numbers(self):
+        ex('R1', 'conf t', 'ip access-list standard L', 'permit host 1.1.1.1', 'permit host 3.3.3.3',
+           '15 permit host 2.2.2.2', 'no 10')
+        out = ex('R1', 'show access-lists L')
+        self.assertIn('    15 permit 2.2.2.2\n    20 permit 3.3.3.3\n', out)
+        self.assertNotIn('1.1.1.1', out)
+
+    def test_implicit_deny(self):
+        ex('R1', 'conf t', 'access-list 101 permit tcp any any eq www', 'int g0/0', 'ip access-group 101 in')
+        self.assertIn('served by WEB', ex('PC1', 'curl http://198.51.100.10/'))
+        self.assertNotIn('bytes=32', ex('PC1', 'ping 198.51.100.10'))
+
+    def test_established(self):
+        ex('R1', 'conf t', 'access-list 110 permit tcp any 192.168.1.0 0.0.0.255 established',
+           'int g0/1', 'ip access-group 110 in')
+        self.assertIn('served by WEB', ex('PC1', 'curl http://198.51.100.10/'))
+        self.assertNotIn('bytes=32', ex('PC1', 'ping 198.51.100.10'))
+
+    def test_bad_syntax(self):
+        out = ex('R1', 'conf t', 'access-list 101 permit tcp any any eq notaport')
+        self.assertIn("% Invalid input detected at '^' marker.", out)
+        caret = [l for l in out.split('\n') if l.strip() == '^'][0]
+        self.assertEqual(caret.index('^'), len('access-list 101 permit tcp any any eq '))
+
+
+class Nat(unittest.TestCase):
+
+    def setUp(self):
+        lab(NAT_LAB)
+        ex('R1', 'conf t', 'access-list 1 permit 192.168.1.0 0.0.0.255', 'int g0/0', 'ip nat inside',
+           'int g0/1', 'ip nat outside')
+
+    def test_without_nat_no_way_back(self):
+        self.assertNotIn('bytes=32', ex('PC1', 'ping 198.51.100.10'))
+
+    def test_overload(self):
+        ex('R1', 'conf t', 'ip nat inside source list 1 interface g0/1 overload')
+        self.assertIn('bytes=32', ex('PC1', 'ping 198.51.100.10'))
+        self.assertIn('served by WEB', ex('PC2', 'curl http://198.51.100.10/'))
+        out = ex('R1', 'show ip nat translations')
+        self.assertIn('Pro Inside global      Inside local       Outside local      Outside global\n', out)
+        self.assertRegex(out, r'icmp 203\.0\.113\.2:\d+ +192\.168\.1\.10:\d+ +198\.51\.100\.10:\d+')
+        self.assertRegex(out, r'tcp 203\.0\.113\.2:\d+ +192\.168\.1\.20:\d+ +198\.51\.100\.10:80 ')
+        ex('R1', 'clear ip nat translation *')
+        self.assertNotIn('192.168', ex('R1', 'show ip nat translations'))
+
+    def test_static(self):
+        ex('R1', 'conf t', 'ip nat inside source static 192.168.1.20 203.0.113.5')
+        ex('ISP', 'conf t', 'ip route 203.0.113.5 255.255.255.255 203.0.113.2')
+        self.assertIn('bytes=32', ex('PC2', 'ping 198.51.100.10'))
+        self.assertIn('bytes=32', ex('WEB', 'ping 203.0.113.5'))
+        self.assertIn('--- 203.0.113.5        192.168.1.20       ---                ---', ex('R1', 'show ip nat translations'))
+        self.assertIn('ip nat inside source static 192.168.1.20 203.0.113.5\n', ex('R1', 'show running-config'))
+
+    def test_pool_runs_out(self):
+        ex('R1', 'conf t', 'ip nat pool ONE 203.0.113.9 203.0.113.9 netmask 255.255.255.252',
+           'ip nat inside source list 1 pool ONE')
+        ex('ISP', 'conf t', 'ip route 203.0.113.8 255.255.255.252 203.0.113.2')
+        self.assertIn('bytes=32', ex('PC1', 'ping 198.51.100.10'))
+        self.assertNotIn('bytes=32', ex('PC2', 'ping 198.51.100.10'))
+
+
 class Diagram(unittest.TestCase):
 
     def test_draws(self):

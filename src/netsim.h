@@ -104,6 +104,56 @@ typedef struct {
     time_t when;
 } ArpEntry;
 
+/* access lists */
+enum { OP_NONE, OP_EQ, OP_NEQ, OP_LT, OP_GT, OP_RANGE };
+typedef struct {
+    int seq;
+    int remark;             /* a remark: text only */
+    char *text;
+    int permit;
+    int proto;              /* 0: ip (any) */
+    uint32_t src, swild, dst, dwild;
+    int sop, sp1, sp2, dop, dp1, dp2;
+    int established, log;
+    int itype;              /* -1: any ICMP */
+    long hits;
+} AclEntry;
+
+typedef struct {
+    char name[32];
+    int ext;                /* extended */
+    int named;              /* ip access-list (else access-list N) */
+    AclEntry *e;
+    int n;
+} Acl;
+
+/* NAT */
+typedef struct {
+    int proto;              /* 0: the whole address */
+    uint32_t local, global;
+    int lport, gport;
+} NatStatic;
+
+typedef struct {
+    char acl[32];
+    char pool[32];          /* "" with an interface */
+    int ifidx;              /* -1 with a pool */
+    int overload;
+} NatRule;
+
+typedef struct {
+    char name[32];
+    uint32_t start, end, mask;
+} NatPool;
+
+typedef struct {
+    int proto;              /* P_*, 0 for a static entry */
+    uint32_t il, ig, ol;    /* inside local, inside global, outside (local = global) */
+    int ilp, igp, olp;
+    int is_static;
+    time_t created, used;
+} NatXlate;
+
 /* OSPF: one process per router (the CCNA's) */
 typedef struct {
     uint32_t net, wild;
@@ -152,6 +202,7 @@ typedef struct {
     int transport_ssh, transport_telnet;
     int set;                /* shown in the config */
     int pw_enc;             /* the password was encrypted (type 7 from now on) */
+    char access_class[32];  /* access-class N in */
 } Line;
 
 struct Device {
@@ -187,6 +238,21 @@ struct Device {
     MacEntry *macs;
     int nmacs;
     Ospf ospf;
+    Acl *acls;
+    int nacl;
+    NatStatic *nat_static;
+    int nnat_static;
+    NatRule *nat_rules;
+    int nnat_rules;
+    NatPool *nat_pools;
+    int nnat_pools;
+    NatXlate *xl;
+    int nxl;
+    long nat_hits, nat_misses;
+    /* what a host answers on: {proto, port} (lab: serve http,dns) */
+    int svc[16][2];
+    int nsvc;
+    int ssh_keys;           /* crypto key generate rsa: the modulus (0: none) */
     /* a PC's own */
     char *pc_dns;
     /* what was typed, for show history: kept per session */
@@ -241,6 +307,8 @@ typedef struct {
     uint32_t src, dst;
     int proto;
     int sport, dport;       /* TCP/UDP ports; ICMP: the echo's identifier in sport */
+    int itype;              /* ICMP: 8 echo, 0 echo-reply, 3 unreachable, 11 time exceeded */
+    int ack;                /* TCP: not the first packet (what "established" matches) */
 } Packet;
 void net_ping(Device *src, uint32_t dst, uint32_t src_ip, PingResult *r);
 /* a TCP connection or UDP request from src to dst:port: 0 answered, 1 refused
@@ -254,6 +322,14 @@ int net_rib(const Device *d, Route *out, int max);          /* the routing table
 int static_default(const Device *d);        /* a usable static default route */
 /* the L3 interfaces a broadcast from interface i of d reaches (other devices) */
 int segment_peers(Device *d, int i, int *pdev, int *pif, int max);
+
+/* acl.c */
+Acl *acl_find(Device *d, const char *name);
+int acl_match(Device *d, const char *name, const Packet *p, int count);   /* 1 permit, 0 deny, -1 no such list */
+void acl_free_all(Device *d);
+void nat_free_all(Device *d);
+const char *port_name(int proto, int port);
+int port_parse(int proto, const char *s);
 
 /* ospf.c */
 int ospf_enabled_if(const Device *d, int i, long *area);   /* 1: OSPF runs on it */
@@ -290,6 +366,8 @@ struct Session {
     int nrange;
     int line_kind;          /* M_LINE: 0 con, 1 vty */
     int cur_vlan;           /* M_VLAN */
+    char cur_acl[32];       /* M_ACL_STD / M_ACL_EXT: the list */
+    char cur_pool[32];      /* M_DHCP: the pool */
     int script;             /* netsim exec: no prompts, no paging, privileged */
     int pc;                 /* a PC's command prompt */
     /* the line being typed */

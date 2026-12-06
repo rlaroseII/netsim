@@ -571,7 +571,7 @@ enum { FW_DELIVERED, FW_DROPPED, FW_UNREACH, FW_TTL, FW_REFUSED };
 /* filters and NAT (acl.c, nat.c): a packet in, out, translated */
 int acl_check(Device *d, int ifidx, int out, const Packet *p);   /* 1 permit */
 void nat_outside_in(Device *d, int in_if, Packet *p);
-void nat_inside_out(Device *d, int in_if, int out_if, Packet *p);
+int nat_inside_out(Device *d, int in_if, int out_if, Packet *p);
 
 static int owns(const Device *d, uint32_t ip)
 {
@@ -606,7 +606,7 @@ static int forward(Device *d, int in_if, Packet *p, int ttl, int *arp_miss, Devi
     if (owns(d, p->dst)) {
         *who = d;
         *who_ip = p->dst;
-        if (p->proto != P_ICMP && !dev_listens(d, p->proto, p->dport))
+        if (p->proto != P_ICMP && !p->ack && !dev_listens(d, p->proto, p->dport))
             return FW_REFUSED;
         return FW_DELIVERED;
     }
@@ -633,7 +633,8 @@ static int forward(Device *d, int in_if, Packet *p, int ttl, int *arp_miss, Devi
         return FW_UNREACH;
     }
     if (in_if >= 0 && d->type == DEV_ROUTER) {
-        nat_inside_out(d, in_if, ifidx, p);
+        if (!nat_inside_out(d, in_if, ifidx, p))
+            return FW_DROPPED;      /* no address left to translate to */
         if (!acl_check(d, ifidx, 1, p)) {
             *who = d;
             *who_ip = d->ifs[in_if].ip;
@@ -675,9 +676,11 @@ static int echo_id = 1;
 /* the answer to a packet that reached `who` (as `at`, after any NAT): back to its sender */
 static int answer(Device *who, const Packet *at, Device *src, uint32_t src_ip, int proto)
 {
-    Packet back = { at->dst, at->src, proto, at->dport, at->sport };
+    Packet back = { at->dst, at->src, proto, at->dport, at->sport, 0, 1 };
     if (proto == P_ICMP && at->proto == P_ICMP)
         back.sport = back.dport = at->sport;
+    if (proto == P_ICMP)
+        back.itype = at->proto == P_ICMP ? 0 : 3;
     Device *b;
     uint32_t bip;
     buf_free(&path);
@@ -689,7 +692,7 @@ static int answer(Device *who, const Packet *at, Device *src, uint32_t src_ip, i
 /* an error (unreachable, time exceeded) from `who` back to the sender */
 static int error_back(Device *who, uint32_t who_ip, const Packet *orig, Device *src)
 {
-    Packet back = { who_ip, orig->src, P_ICMP, 0, 0 };
+    Packet back = { who_ip, orig->src, P_ICMP, orig->sport, orig->sport, 3, 0 };
     Device *b;
     uint32_t bip;
     buf_free(&path);
@@ -714,7 +717,7 @@ void net_ping(Device *src, uint32_t dst, uint32_t src_ip, PingResult *r)
         return;
     g_src_fail = 0;
     g_admin = 0;
-    Packet p = { src_ip, dst, P_ICMP, echo_id, echo_id };
+    Packet p = { src_ip, dst, P_ICMP, echo_id, echo_id, 8, 0 };
     echo_id = echo_id % 65000 + 1;
     Packet orig = p;
     int st = forward(src, -1, &p, 255, &miss, &who, &who_ip, 0);
@@ -749,7 +752,7 @@ int net_connect(Device *src, uint32_t dst, int proto, int port, PingResult *r)
     eph = eph >= 65000 ? 49152 : eph + 1;
     /* a connection tries a few times, as TCP does: ARP has time to finish */
     for (int attempt = 0; attempt < 3; attempt++) {
-        Packet p = { src_ip, dst, proto, eph, port };
+        Packet p = { src_ip, dst, proto, eph, port, 0, 0 };
         Packet orig = p;
         Device *who;
         uint32_t who_ip;
@@ -798,7 +801,8 @@ void net_trace(Device *src, uint32_t dst, PingResult *r)
             buf_free(&path);
             Device *who;
             uint32_t who_ip;
-            Packet p = { src_ip, dst, udp ? P_UDP : P_ICMP, 49152 + ttl * 3 + probe, 33434 + ttl * 3 + probe };
+            Packet p = { src_ip, dst, udp ? P_UDP : P_ICMP, 49152 + ttl * 3 + probe, 33434 + ttl * 3 + probe,
+                         udp ? 0 : 8, 0 };
             Packet orig = p;
             g_admin = 0;
             int st = forward(src, -1, &p, ttl, NULL, &who, &who_ip, 0);

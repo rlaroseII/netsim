@@ -87,6 +87,22 @@ void ospf_text(Buf *b, const Device *d);
 void *ospf_snapshot(void);
 void ospf_report(void *before);
 
+/* acl.c */
+int c_access_list(Session *, char **, int, int);
+int c_ip_access_list(Session *, char **, int, int);
+int c_acl_entry(Session *, char **, int, int);
+int c_access_group(Session *, char **, int, int);
+int c_access_class(Session *, char **, int, int);
+int sh_access_lists(Session *, char **, int, int);
+int c_clear_acl(Session *, char **, int, int);
+int c_ip_nat_if(Session *, char **, int, int);
+int c_nat_static(Session *, char **, int, int);
+int c_nat_pool(Session *, char **, int, int);
+int c_nat_rule(Session *, char **, int, int);
+int sh_nat_xlate(Session *, char **, int, int);
+int sh_nat_stats(Session *, char **, int, int);
+int c_clear_nat(Session *, char **, int, int);
+
 /* cmds.c */
 void do_reload(Device *d);
 void sess_reload_notice(Device *d);
