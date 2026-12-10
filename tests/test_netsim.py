@@ -533,6 +533,16 @@ class Ospf(unittest.TestCase):
         self.assertRegex(out, r'2\.2\.2\.2 +1 +2WAY/DROTHER ')
         self.assertIn('Neighbor ID     Pri   State           Dead Time   Address         Interface', out)
 
+    def test_two_alone_then_together(self):
+        # each alone is DR of its own; when their hellos agree, one stays DR, the other is BDR
+        lab(OSPF_LINE)
+        ex('R1', 'conf t', 'int g0/0', 'ip ospf hello-interval 5')
+        ex('R1', 'conf t', 'int g0/0', 'no ip ospf hello-interval')
+        mine = [l.split()[5] for l in ex('R1', 'show ip ospf interface brief').split('\n') if l.startswith('Gi0/0 ')][0]
+        theirs = [l for l in ex('R1', 'show ip ospf neighbor').split('\n') if l.endswith('GigabitEthernet0/0')][0]
+        self.assertEqual({mine, theirs.split()[2].split('/')[1]}, {'DR', 'BDR'})
+        self.assertIn('O        10.0.12.0/30', ex('R3', 'show ip route ospf') + ex('R3', 'show ip route'))
+
     def test_ip_ospf_makes_the_process(self):
         lab(OSPF_LAN)
         ex('R1', 'conf t', 'no router ospf 1', 'interface range g0/0 - 1', 'ip ospf 1 area 0')

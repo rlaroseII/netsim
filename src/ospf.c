@@ -218,14 +218,17 @@ static void build(void)
                 cand[nc++] = x->nbr[k];
         /* who holds the jobs from before (still here, still eligible) */
         int hdr = -1, hbdr = -1;
+        /* (two segments that meet, each with its DR: the better one stays DR) */
         for (int k = 0; k < nc; k++)
             for (int h = 0; h < nold; h++)
                 if (old[h].dev == T[cand[k]].dev && old[h].ifidx == T[cand[k]].ifidx) {
-                    if (old[h].role == 1)
-                        hdr = cand[k];
-                    else
-                        hbdr = cand[k];
+                    int *slot = old[h].role == 1 ? &hdr : &hbdr;
+                    OI *c = &T[cand[k]];
+                    if (*slot < 0 || c->prio > T[*slot].prio || (c->prio == T[*slot].prio && c->rid > T[*slot].rid))
+                        *slot = cand[k];
                 }
+        if (hbdr == hdr)
+            hbdr = -1;
         /* the DR stays; without one the BDR takes over; without either, the best */
         int dr = hdr >= 0 ? hdr : hbdr, bdr = hdr >= 0 ? hbdr : -1;
         if (dr < 0)
