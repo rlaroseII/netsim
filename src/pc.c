@@ -58,6 +58,20 @@ static void ipconfig(Session *s, int all)
         outf(s, "   DHCP Enabled. . . . . . . . . . . : %s\n"
                 "   Autoconfiguration Enabled . . . . : Yes\n", d->dhcp ? "Yes" : "No");
     }
+    /* IPv6: the global addresses, then the link-local one (Windows' %zone: 12) */
+    {
+        uint8_t ad[4][16], ll[16];
+        int pl[4];
+        int na = v6_addrs(d, 0, ad, pl, 4);
+        char a6[48];
+        for (int k = 0; k < na; k++) {
+            ip6_str(ad[k], a6, 0);
+            outf(s, "   IPv6 Address. . . . . . . . . . . : %s%s\n", a6, all ? "(Preferred) " : "");
+        }
+        v6_ll(d, 0, ll);
+        ip6_str(ll, a6, 0);
+        outf(s, "   Link-local IPv6 Address . . . . . : %s%%12%s\n", a6, all ? "(Preferred) " : "");
+    }
     if (f->ip_set) {
         ip_str(f->ip, ip);
         ip_str(f->mask, m);
@@ -72,7 +86,24 @@ static void ipconfig(Session *s, int all)
     }
     if (d->default_gw)
         ip_str(d->default_gw, gw);
-    outf(s, "   Default Gateway . . . . . . . . . : %s\n", gw);
+    {
+        uint8_t g6[16], a6[16];
+        int has6 = 0;
+        if (d->pc_gw6_set) {
+            memcpy(g6, d->pc_gw6, 16);
+            has6 = 1;
+        } else
+            has6 = v6_slaac(d, 0, a6, g6);
+        if (has6) {
+            char gs[48];
+            ip6_str(g6, gs, 0);
+            int ll = g6[0] == 0xfe && (g6[1] & 0xc0) == 0x80;
+            outf(s, "   Default Gateway . . . . . . . . . : %s%s\n", gs, ll ? "%12" : "");
+            if (gw[0])
+                outf(s, "                                       %s\n", gw);
+        } else
+            outf(s, "   Default Gateway . . . . . . . . . : %s\n", gw);
+    }
     if (all && d->dhcp && d->dhcp_server) {
         char t1[64], t2[64], sv[16];
         struct tm tm;
@@ -95,9 +126,58 @@ static void ipconfig(Session *s, int all)
     out(s, "\n");
 }
 
+static void ping6(Session *s, const uint8_t a[16], int count)
+{
+    Device *d = s->dev;
+    char as[48];
+    ip6_str(a, as, 0);
+    outf(s, "\nPinging %s with 32 bytes of data:\n", as);
+    int recv = 0, fail = 0;
+    uint8_t own[16];
+    v6_ll(d, 0, own);
+    for (int i = 0; i < count; i++) {
+        int ifidx, has_nh;
+        uint8_t nh[16];
+        if (!if_link_up(d, 0) || (!v6_owns(d, a) && v6_lookup(d, a, &ifidx, nh, &has_nh) < 0)) {
+            out(s, "PING: transmit failed. General failure. \n");
+            fail++;
+            continue;
+        }
+        PingResult r;
+        net_ping6(d, a, &r);
+        if (r.ok) {
+            outf(s, "Reply from %s: time<1ms\n", as);
+            recv++;
+        } else if (r.unreachable) {
+            char f[48];
+            ip6_str(r.from6, f, 0);
+            outf(s, "Reply from %s: Destination %s unreachable.\n", f, r.code6 == 3 ? "host" : "net");
+            recv++;
+        } else if (r.src_arp_fail) {
+            uint8_t ad[4][16];
+            int pl[4];
+            char f[48];
+            ip6_str(v6_addrs(d, 0, ad, pl, 4) ? ad[0] : own, f, 0);
+            outf(s, "Reply from %s: Destination host unreachable.\n", f);
+            recv++;
+        } else
+            out(s, "Request timed out.\n");
+    }
+    outf(s, "\nPing statistics for %s:\n", as);
+    outf(s, "    Packets: Sent = %d, Received = %d, Lost = %d (%d%% loss),\n", count, recv, count - recv,
+         (count - recv) * 100 / count);
+    if (recv && !fail)
+        out(s, "Approximate round trip times in milli-seconds:\n    Minimum = 0ms, Maximum = 0ms, Average = 0ms\n");
+}
+
 static void ping(Session *s, const char *target, int count)
 {
     Device *d = s->dev;
+    uint8_t a6[16];
+    if (strchr(target, ':') && ip6_parse(target, a6) == 0) {
+        ping6(s, a6, count);
+        return;
+    }
     uint32_t ip;
     if (ip_parse(target, &ip) < 0) {
         outf(s, "Ping request could not find host %s. Please check the name and try again.\n", target);
@@ -148,9 +228,37 @@ static void ping(Session *s, const char *target, int count)
         out(s, "Approximate round trip times in milli-seconds:\n    Minimum = 0ms, Maximum = 0ms, Average = 0ms\n");
 }
 
+static void tracert6(Session *s, const uint8_t a[16])
+{
+    char as[48];
+    ip6_str(a, as, 0);
+    outf(s, "\nTracing route to %s over a maximum of 30 hops\n\n", as);
+    PingResult r;
+    uint8_t hops[30][16];
+    net_trace6(s->dev, a, &r, hops);
+    for (int h = 0; h < r.hops && h < 30; h++) {
+        if (!r.probes[h]) {
+            outf(s, "%3d     *        *        *     Request timed out.\n", h + 1);
+            continue;
+        }
+        char hs[48];
+        ip6_str(hops[h], hs, 0);
+        if (h == r.hops - 1 && r.unreachable)
+            outf(s, "%3d  %s  reports: Destination %s unreachable.\n", h + 1, hs, r.code6 == 3 ? "host" : "net");
+        else
+            outf(s, "%3d    <1 ms    <1 ms    <1 ms  %s \n", h + 1, hs);
+    }
+    out(s, "\nTrace complete.\n");
+}
+
 static void tracert(Session *s, const char *target)
 {
     Device *d = s->dev;
+    uint8_t a6[16];
+    if (strchr(target, ':') && ip6_parse(target, a6) == 0) {
+        tracert6(s, a6);
+        return;
+    }
     uint32_t ip;
     if (ip_parse(target, &ip) < 0) {
         outf(s, "Unable to resolve target system name %s.\n", target);
@@ -277,10 +385,79 @@ static void tcp_open(Session *s, const char *host, int port)
 }
 
 /* netsh interface ipv4 set address name="Ethernet0" static IP MASK [GW] */
+/* netsh interface ipv6 add|delete address "Ethernet0" ADDR[/LEN] ; add|delete route ::/0 "Ethernet0" GW */
+static void netsh6(Session *s, char **t, int n)
+{
+    Device *d = s->dev;
+    Iface *f = &d->ifs[0];
+    int add = -1, i = 0;
+    for (; i < n; i++)
+        if (!strcasecmp(t[i], "add") || !strcasecmp(t[i], "delete")) {
+            add = !strcasecmp(t[i], "add");
+            break;
+        }
+    if (add < 0 || i + 2 >= n) {
+        out(s, "The syntax supplied for this command is not valid. Check help for the correct syntax.\n\n"
+               "Usage: netsh interface ipv6 add address \"Ethernet0\" <IPv6 address>[/<length>]\n"
+               "   or: netsh interface ipv6 add route ::/0 \"Ethernet0\" <gateway>\n\n");
+        return;
+    }
+    if (!strcasecmp(t[i + 1], "address")) {
+        const char *w = t[n - 1];
+        uint8_t a[16];
+        int plen = 64;
+        if ((strchr(w, '/') ? ip6_prefix_parse(w, a, &plen) : ip6_parse(w, a)) < 0) {
+            out(s, "The parameter is incorrect.\n\n");
+            return;
+        }
+        int at = -1;
+        for (int k = 0; k < f->nv6; k++)
+            if (!memcmp(f->v6[k].a, a, 16))
+                at = k;
+        if (add) {
+            if (at >= 0) {
+                out(s, "The object already exists.\n\n");
+                return;
+            }
+            if (f->nv6 < 4) {
+                memcpy(f->v6[f->nv6].a, a, 16);
+                f->v6[f->nv6].plen = plen;
+                f->v6[f->nv6++].eui = 0;
+            }
+        } else if (at >= 0)
+            f->v6[at] = f->v6[--f->nv6];
+        else {
+            out(s, "Element not found.\n\n");
+            return;
+        }
+    } else if (!strcasecmp(t[i + 1], "route")) {
+        uint8_t g[16];
+        if (add && ip6_parse(t[n - 1], g) < 0) {
+            out(s, "The parameter is incorrect.\n\n");
+            return;
+        }
+        if (add) {
+            memcpy(d->pc_gw6, g, 16);
+            d->pc_gw6_set = 1;
+        } else
+            d->pc_gw6_set = 0;
+    }
+    free(d->nd);
+    d->nd = NULL;
+    d->nnd = 0;
+    lab_changed();
+    out(s, "Ok.\n\n");
+}
+
 static void netsh(Session *s, char **t, int n)
 {
     Device *d = s->dev;
     int st = -1;
+    for (int i = 0; i < n; i++)
+        if (!strcasecmp(t[i], "ipv6")) {
+            netsh6(s, t, n);
+            return;
+        }
     for (int i = 0; i < n; i++) {
         if (!strcasecmp(t[i], "static"))
             st = i;
@@ -356,6 +533,8 @@ void pc_run_line(Session *s, const char *line)
                 count = atoi(t[++i]);
             else if (!strcasecmp(t[i], "-t"))
                 count = 4;
+            else if (!strcmp(t[i], "-6") || !strcmp(t[i], "-4"))
+                ;
             else
                 target = t[i];
         }

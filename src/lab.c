@@ -140,6 +140,7 @@ void dev_reset_config(Device *d)
         f->psec = f->psec_sticky = f->npsec = f->psec_count = 0;
         f->psec_max = 1;
         f->psec_viol = PSEC_SHUTDOWN;
+        f->nv6 = f->v6_enable = f->v6_auto = f->v6_ll_set = 0;
         if (f->kind == IF_PO)
             f->exists = 0;
         if (f->kind == IF_SUB || f->kind == IF_LOOP || (f->kind == IF_SVI && strcmp(f->name, "Vlan1")))
@@ -149,6 +150,11 @@ void dev_reset_config(Device *d)
     free(d->routes);
     d->routes = NULL;
     d->nroutes = 0;
+    d->v6_routing = 0;
+    d->nr6 = 0;
+    free(d->nd);
+    d->nd = NULL;
+    d->nnd = 0;
     free(d->ospf.nets);
     memset(&d->ospf, 0, sizeof d->ospf);
     acl_free_all(d);
@@ -458,6 +464,21 @@ int lab_load(const char *path, char *err, size_t errlen)
                     k++;
                 } else if (!strcmp(tok[k], "dhcp") && type == DEV_PC) {
                     d->dhcp = 1;
+                } else if (!strcmp(tok[k], "ip6") && k + 1 < nt && type == DEV_PC) {
+                    Iface *f = &d->ifs[0];
+                    if (f->nv6 >= 4 || ip6_prefix_parse(tok[k + 1], f->v6[f->nv6].a, &f->v6[f->nv6].plen) < 0) {
+                        rc = fail(err, errlen, ln, "not an IPv6 address/length", tok[k + 1]);
+                        break;
+                    }
+                    f->v6[f->nv6++].eui = 0;
+                    k++;
+                } else if (!strcmp(tok[k], "gw6") && k + 1 < nt && type == DEV_PC) {
+                    if (ip6_parse(tok[k + 1], d->pc_gw6) < 0) {
+                        rc = fail(err, errlen, ln, "not an IPv6 address", tok[k + 1]);
+                        break;
+                    }
+                    d->pc_gw6_set = 1;
+                    k++;
                 } else if (!strcmp(tok[k], "gw") && k + 1 < nt && type == DEV_PC) {
                     if (ip_parse(tok[k + 1], &d->default_gw) < 0) {
                         rc = fail(err, errlen, ln, "not an address", tok[k + 1]);
@@ -572,6 +593,19 @@ void lab_save_state(void)
             ip_str(d->ifs[0].ip, ip);
             ip_str(d->default_gw, gw);
             buf_printf(&b, "pc %s %s %d %s\n", d->name, ip, mask_len(d->ifs[0].mask), gw);
+            /* its IPv6: the addresses and the gateway as they are now */
+            buf_printf(&b, "pc6 %s", d->name);
+            for (int k = 0; k < d->ifs[0].nv6; k++) {
+                char a[48];
+                ip6_str(d->ifs[0].v6[k].a, a, 0);
+                buf_printf(&b, " %s/%d", a, d->ifs[0].v6[k].plen);
+            }
+            if (d->pc_gw6_set) {
+                char a[48];
+                ip6_str(d->pc_gw6, a, 0);
+                buf_printf(&b, " gw6 %s", a);
+            }
+            buf_adds(&b, "\n");
             continue;
         }
         char *run = config_text(d);
@@ -650,6 +684,27 @@ int lab_restore_state(void)
             char a[64], ia[32], bb[64], ib[32], e[100];
             if (!strcmp(tag, "cable") && sscanf(p, "cable %63s %31s %63s %31s", a, ia, bb, ib) == 4)
                 lab_cable(a, ia, bb, ib, e, sizeof e);
+            p = nl + 1;
+            continue;
+        }
+        if (!strcmp(tag, "pc6")) {
+            if (d) {
+                Iface *f = &d->ifs[0];
+                f->nv6 = 0;
+                d->pc_gw6_set = 0;
+                char line[400];
+                snprintf(line, sizeof line, "%.*s", (int)(nl - p), p);
+                char *save, *w = strtok_r(line, " ", &save);
+                w = strtok_r(NULL, " ", &save);
+                while ((w = strtok_r(NULL, " ", &save))) {
+                    if (!strcmp(w, "gw6")) {
+                        w = strtok_r(NULL, " ", &save);
+                        if (w && ip6_parse(w, d->pc_gw6) == 0)
+                            d->pc_gw6_set = 1;
+                    } else if (f->nv6 < 4 && ip6_prefix_parse(w, f->v6[f->nv6].a, &f->v6[f->nv6].plen) == 0)
+                        f->v6[f->nv6++].eui = 0;
+                }
+            }
             p = nl + 1;
             continue;
         }

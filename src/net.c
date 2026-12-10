@@ -159,7 +159,7 @@ static void arrive(Flood *f, int dev, int port, int tag, int parent)
         return;
     }
     if (d->type == DEV_ROUTER) {
-        if (!tag && p->ip_set)
+        if (!tag && (p->ip_set || v6_on(p)))
             fl_push(f, (Node){ dev, port, 0, parent, port });
         for (int i = 0; i < d->nif; i++) {
             Iface *s = &d->ifs[i];
@@ -859,6 +859,243 @@ void net_trace(Device *src, uint32_t dst, PingResult *r)
         }
         if (unreach) {
             r->unreachable = 1;
+            break;
+        }
+    }
+    buf_free(&path);
+}
+
+/* --- IPv6 --------------------------------------------------------------------------------------- */
+
+static void nd_learn(Device *d, const uint8_t a[16], const uint8_t *mac, int ifidx)
+{
+    for (int i = 0; i < d->nnd; i++)
+        if (!memcmp(d->nd[i].a, a, 16)) {
+            memcpy(d->nd[i].mac, mac, 6);
+            d->nd[i].ifidx = ifidx;
+            d->nd[i].when = time(NULL);
+            return;
+        }
+    d->nd = xrealloc(d->nd, (size_t)(d->nnd + 1) * sizeof *d->nd);
+    Nd6 *e = &d->nd[d->nnd++];
+    memcpy(e->a, a, 16);
+    memcpy(e->mac, mac, 6);
+    e->ifidx = ifidx;
+    e->when = time(NULL);
+}
+
+static int if_owns6(const Device *e, int i, const uint8_t a[16])
+{
+    if (!(e->type == DEV_PC || v6_on(&e->ifs[i])) || !if_up(e, i))
+        return 0;
+    uint8_t ll[16];
+    v6_ll(e, i, ll);
+    if (!memcmp(ll, a, 16))
+        return 1;
+    uint8_t ad[4][16];
+    int pl[4];
+    int n = v6_addrs(e, i, ad, pl, 4);
+    for (int k = 0; k < n; k++)
+        if (!memcmp(ad[k], a, 16))
+            return 1;
+    return 0;
+}
+
+/* neighbor discovery: who on interface i's segment has target (a solicitation, an advertisement) */
+static int nd_resolve(Device *d, int i, const uint8_t target[16], int *rdev, int *rif)
+{
+    Flood f;
+    flood(d, i, &f);
+    int hit = -1;
+    for (int k = 0; k < f.nn && hit < 0; k++) {
+        Node *n = &f.n[k];
+        if (n->endpoint < 0 || &LAB.devs[n->dev] == d)
+            continue;
+        if (if_owns6(&LAB.devs[n->dev], n->endpoint, target))
+            hit = k;
+    }
+    if (hit < 0) {
+        free(f.n);
+        return -1;
+    }
+    Node *h = &f.n[hit];
+    Device *e = &LAB.devs[h->dev];
+    const uint8_t *smac = d->ifs[i].kind == IF_SUB ? d->ifs[d->ifs[i].parent].mac : d->ifs[i].mac;
+    const uint8_t *emac = e->ifs[h->endpoint].mac;
+    for (int k = 0; k < f.nn; k++) {
+        Node *n = &f.n[k];
+        if (n->endpoint == -1 && n->port >= 0 && LAB.devs[n->dev].type == DEV_SWITCH)
+            mac_learn(&LAB.devs[n->dev], smac, n->vlan, n->port);
+    }
+    for (int x = hit; x > 0; x = f.n[x].parent) {
+        Node *n = &f.n[x];
+        if (n->endpoint == -2) {
+            if (!psec_allow(&LAB.devs[n->dev], n->port, emac, n->vlan)) {
+                free(f.n);
+                return -1;
+            }
+            mac_learn(&LAB.devs[n->dev], emac, n->vlan, n->port);
+        }
+    }
+    path_through(&f, hit);
+    *rdev = h->dev;
+    *rif = h->endpoint;
+    nd_learn(d, target, emac, i);
+    uint8_t ll[16];
+    v6_ll(d, i, ll);
+    nd_learn(e, ll, smac, h->endpoint);
+    free(f.n);
+    return 0;
+}
+
+static int g6_code;
+
+/*
+ * An IPv6 packet from src6 to dst at d (in on in_if, or -1 at its source).
+ * *who: who delivered or refused it; who6: the address an error came from.
+ */
+static int forward6(Device *d, int in_if, const uint8_t dst[16], int hlim, Device **who, uint8_t who6[16],
+                    int hops)
+{
+    if (v6_owns(d, dst)) {
+        *who = d;
+        memcpy(who6, dst, 16);
+        return FW_DELIVERED;
+    }
+    if (in_if >= 0) {
+        if (d->type != DEV_ROUTER || !d->v6_routing)
+            return FW_DROPPED;      /* a host, or a router not forwarding IPv6 */
+        if (--hlim <= 0) {
+            *who = d;
+            v6_ll(d, in_if, who6);
+            uint8_t ad[4][16];
+            int pl[4];
+            if (v6_addrs(d, in_if, ad, pl, 4))
+                memcpy(who6, ad[0], 16);
+            return FW_TTL;
+        }
+        g_routers++;
+    }
+    if (hops > 30)
+        return FW_DROPPED;
+    int ifidx, has_nh;
+    uint8_t nh[16];
+    if (v6_lookup(d, dst, &ifidx, nh, &has_nh) < 0) {
+        if (in_if < 0)
+            return FW_DROPPED;
+        *who = d;
+        uint8_t ad[4][16];
+        int pl[4];
+        v6_ll(d, in_if, who6);
+        if (v6_addrs(d, in_if, ad, pl, 4))
+            memcpy(who6, ad[0], 16);
+        g6_code = 0;
+        return FW_UNREACH;
+    }
+    path_add(d->name, d->ifs[ifidx].shortname);
+    int rd, ri;
+    if (nd_resolve(d, ifidx, has_nh ? nh : dst, &rd, &ri) < 0) {
+        if (in_if < 0) {
+            g_src_fail = 1;
+            return FW_DROPPED;
+        }
+        /* nobody answered the solicitation: address unreachable */
+        *who = d;
+        uint8_t ad[4][16];
+        int pl[4];
+        v6_ll(d, in_if, who6);
+        if (v6_addrs(d, in_if, ad, pl, 4))
+            memcpy(who6, ad[0], 16);
+        g6_code = 3;
+        return FW_UNREACH;
+    }
+    return forward6(&LAB.devs[rd], ri, dst, hlim, who, who6, hops + 1);
+}
+
+/* the source address d uses toward dst: a global address of the way out (its link-local for one) */
+static int source6(Device *d, const uint8_t dst[16], uint8_t src[16])
+{
+    int ifidx, has_nh;
+    uint8_t nh[16];
+    if (v6_lookup(d, dst, &ifidx, nh, &has_nh) < 0)
+        return -1;
+    uint8_t ad[4][16];
+    int pl[4];
+    if (v6_addrs(d, ifidx, ad, pl, 4) && !(dst[0] == 0xfe && (dst[1] & 0xc0) == 0x80))
+        memcpy(src, ad[0], 16);
+    else
+        v6_ll(d, ifidx, src);
+    return 0;
+}
+
+void net_ping6(Device *src, const uint8_t dst[16], PingResult *r)
+{
+    memset(r, 0, sizeof *r);
+    buf_free(&path);
+    if (v6_owns(src, dst)) {
+        r->ok = 1;
+        return;
+    }
+    uint8_t me[16];
+    if (source6(src, dst, me) < 0)
+        return;
+    g_src_fail = 0;
+    g_routers = 0;
+    g6_code = 0;
+    Device *who;
+    uint8_t w6[16];
+    int st = forward6(src, -1, dst, 64, &who, w6, 0);
+    r->src_arp_fail = g_src_fail;
+    snprintf(r->path, sizeof r->path, "%s", path.s ? path.s : "");
+    free(LAB.last_path);
+    LAB.last_path = xstrdup(r->path);
+    if (st == FW_DELIVERED) {
+        int routers = g_routers;
+        buf_free(&path);
+        Device *b;
+        uint8_t b6[16];
+        r->ok = forward6(who, -1, me, 64, &b, b6, 0) == FW_DELIVERED && b == src;
+        r->ttl = (who->type == DEV_PC ? 128 : 64) - routers;
+    } else if (st == FW_UNREACH) {
+        buf_free(&path);
+        Device *b;
+        uint8_t b6[16];
+        r->unreachable = forward6(who, -1, me, 64, &b, b6, 0) == FW_DELIVERED && b == src;
+        memcpy(r->from6, w6, 16);
+        r->code6 = g6_code;
+    }
+    buf_free(&path);
+}
+
+void net_trace6(Device *src, const uint8_t dst[16], PingResult *r, uint8_t hops[][16])
+{
+    memset(r, 0, sizeof *r);
+    uint8_t me[16];
+    if (source6(src, dst, me) < 0)
+        return;
+    for (int hl = 1; hl <= 30; hl++) {
+        r->hops = hl;
+        buf_free(&path);
+        Device *who;
+        uint8_t w6[16];
+        g6_code = 0;
+        int st = forward6(src, -1, dst, hl, &who, w6, 0);
+        if (st == FW_DROPPED)
+            continue;
+        Device *b;
+        uint8_t b6[16];
+        buf_free(&path);
+        if (forward6(who, -1, me, 64, &b, b6, 0) != FW_DELIVERED || b != src)
+            continue;
+        r->probes[hl - 1] = 7;
+        memcpy(hops[hl - 1], st == FW_DELIVERED ? dst : w6, 16);
+        if (st == FW_DELIVERED) {
+            r->ok = 1;
+            break;
+        }
+        if (st == FW_UNREACH) {
+            r->unreachable = 1;
+            r->code6 = g6_code;
             break;
         }
     }

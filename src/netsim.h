@@ -37,6 +37,24 @@ int mask_valid(uint32_t mask);
 int mask_len(uint32_t mask);
 uint32_t len_mask(int len);
 
+/* --- IPv6 ------------------------------------------------------------------------ */
+
+typedef struct {
+    uint8_t net[16];
+    int plen;
+    uint8_t nh[16];
+    int has_nh;
+    int ifidx;              /* -1: none */
+    int ad;
+} Route6;
+
+typedef struct {
+    uint8_t a[16];
+    uint8_t mac[6];
+    int ifidx;
+    time_t when;
+} Nd6;
+
 /* --- the lab ------------------------------------------------------------------------ */
 
 enum { DEV_ROUTER, DEV_SWITCH, DEV_PC };
@@ -104,6 +122,17 @@ typedef struct {
     int psec_count;         /* violations */
     uint8_t psec_last[6];
     int psec_last_vlan;
+    /* IPv6 */
+    struct {
+        uint8_t a[16];
+        int plen;
+        int eui;            /* typed with eui-64: a is the prefix, the address adds the EUI-64 ID */
+    } v6[4];
+    int nv6;
+    int v6_enable;          /* ipv6 enable: a link-local address with no global one */
+    int v6_auto;            /* ipv6 address autoconfig (SLAAC, from a router's RA) */
+    uint8_t v6_ll[16];      /* ipv6 address FE80::X link-local */
+    int v6_ll_set;
 } Iface;
 
 enum { NAT_INSIDE = 1, NAT_OUTSIDE = 2 };
@@ -326,6 +355,14 @@ struct Device {
     uint32_t dhcp_gw;       /* a router's: from its server (the S* route, distance 254) */
     /* a PC's own */
     char *pc_dns;
+    /* IPv6: forwarding, static routes, the neighbor cache; a PC's static address and gateway */
+    int v6_routing;
+    Route6 r6[32];
+    int nr6;
+    Nd6 *nd;
+    int nnd;
+    uint8_t pc_gw6[16];
+    int pc_gw6_set;
     /* what was typed, for show history: kept per session */
     time_t booted;
 };
@@ -367,6 +404,8 @@ typedef struct {
     char path[600];
     int hops;
     uint32_t hop_ip[32];    /* traceroute: who answered each TTL (0: *) */
+    uint8_t from6[16];      /* IPv6: who said unreachable */
+    int code6;              /* its ICMPv6 code: 0 no route, 1 prohibited, 3 address */
     int ttl;                /* the reply's TTL as it arrived */
     unsigned char probes[32];   /* traceroute: which of the 3 probes came back (bits) */
     int src_arp_fail;       /* the sender itself found no one (Windows: unreachable from itself) */
@@ -394,6 +433,20 @@ int net_rib(const Device *d, Route *out, int max);          /* the routing table
 int static_default(const Device *d);        /* a usable static default route */
 /* the L3 interfaces a broadcast from interface i of d reaches (other devices) */
 int segment_peers(Device *d, int i, int *pdev, int *pif, int max);
+
+/* ipv6.c */
+int ip6_parse(const char *s, uint8_t a[16]);                 /* 0 ok */
+int ip6_prefix_parse(const char *s, uint8_t a[16], int *plen);
+void ip6_str(const uint8_t a[16], char *out, int upper);     /* out: 40 bytes */
+int v6_on(const Iface *f);                                  /* the interface has IPv6 at all */
+void v6_ll(const Device *d, int i, uint8_t out[16]);         /* its link-local address */
+int v6_addrs(const Device *d, int i, uint8_t out[][16], int *plen, int max);   /* global ones */
+int v6_owns(const Device *d, const uint8_t a[16]);
+int v6_lookup(Device *d, const uint8_t dst[16], int *ifidx, uint8_t nh[16], int *has_nh);
+int v6_rib(const Device *d, Route6 *out, char *code, int max);
+int v6_slaac(const Device *d, int i, uint8_t addr[16], uint8_t gw[16]);  /* 1: an RA gave one */
+void net_ping6(Device *src, const uint8_t dst[16], PingResult *r);
+void net_trace6(Device *src, const uint8_t dst[16], PingResult *r, uint8_t hops[][16]);
 
 /* acl.c */
 int acl_check(Device *d, int ifidx, int out, const Packet *p);   /* an interface's list: 1 let through */

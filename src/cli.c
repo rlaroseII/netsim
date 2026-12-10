@@ -61,7 +61,8 @@ static void syn_init(void)
 static int is_param(const char *t)
 {
     return !strcmp(t, "A.B.C.D") || !strcmp(t, "WORD") || !strcmp(t, "LINE") || !strcmp(t, "IF") ||
-           !strcmp(t, "IFNEW") || !strcmp(t, "IFRANGE") || t[0] == '<' || !strcmp(t, "H.H.H");
+           !strcmp(t, "IFNEW") || !strcmp(t, "IFRANGE") || t[0] == '<' || !strcmp(t, "H.H.H") ||
+           !strncmp(t, "X:X:X:X::X", 10);
 }
 
 /* --- interface names as typed ---------------------------------------------------- */
@@ -170,6 +171,15 @@ static int match_param(const char *p, const char *t)
     if (!strcmp(p, "A.B.C.D")) {
         uint32_t ip;
         return ip_parse(t, &ip) == 0;
+    }
+    if (!strcmp(p, "X:X:X:X::X")) {
+        uint8_t a[16];
+        return !strchr(t, '/') && ip6_parse(t, a) == 0;
+    }
+    if (!strcmp(p, "X:X:X:X::X/<0-128>")) {
+        uint8_t a[16];
+        int l;
+        return ip6_prefix_parse(t, a, &l) == 0;
     }
     if (!strcmp(p, "H.H.H")) {
         unsigned a, b, c;

@@ -158,6 +158,7 @@ static void iface_text(Buf *b, const Device *d, int i)
         buf_printf(b, " duplex %s\n", f->duplex[0] ? f->duplex : "auto");
         buf_printf(b, " speed %s\n", f->speed[0] ? f->speed : "auto");
     }
+    v6_if_text(b, d, i);
     buf_adds(b, "!\n");
 }
 
@@ -198,7 +199,7 @@ char *config_text(Device *d)
     if (d->domain_name)
         buf_printf(&b, sw ? "ip domain-name %s\n" : "ip domain name %s\n", d->domain_name);
     if (!sw)
-        buf_adds(&b, "ip cef\nno ipv6 cef\n");
+        buf_adds(&b, d->v6_routing ? "ip cef\nipv6 unicast-routing\nipv6 cef\n" : "ip cef\nno ipv6 cef\n");
     buf_adds(&b, "!\n");
     if (!d->cdp)
         buf_adds(&b, "no cdp run\n!\n");
@@ -251,6 +252,10 @@ char *config_text(Device *d)
         }
         if (d->nroutes || d->nnat_rules || d->nnat_static || d->nnat_pools)
             buf_adds(&b, "!\n");
+        if (d->nr6) {
+            v6_route_text(&b, d);
+            buf_adds(&b, "!\n");
+        }
         if (d->nacl) {
             acl_config_text(&b, d);
             buf_adds(&b, "!\n");

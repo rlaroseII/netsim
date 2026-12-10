@@ -1266,6 +1266,104 @@ class OspfTriangle(unittest.TestCase):
         self.assertNotIn('Pool A :', out)
 
 
+V6_LAB = """lab v6
+device R1 router at 2 0
+device R2 router at 22 0
+device SW1 switch at 1 7
+device PC1 pc at 0 14
+device PC2 pc at 12 14 ip6 2001:db8:1::20/64 gw6 2001:db8:1::1
+device PC3 pc at 22 8 ip 10.3.3.10/24 gw 10.3.3.1
+link R1 Gi0/0 R2 Gi0/0
+link R1 Gi0/1 SW1 Gi0/1
+link SW1 Fa0/1 PC1 eth0
+link SW1 Fa0/2 PC2 eth0
+link R2 Gi0/1 PC3 eth0
+config R1
+hostname R1
+interface GigabitEthernet0/0
+ no shutdown
+interface GigabitEthernet0/1
+ no shutdown
+end
+config R2
+hostname R2
+interface GigabitEthernet0/0
+ no shutdown
+interface GigabitEthernet0/1
+ ip address 10.3.3.1 255.255.255.0
+ no shutdown
+end
+"""
+V6_R1 = ('conf t', 'ipv6 unicast-routing', 'int g0/1', 'ipv6 address 2001:db8:1::1/64', 'int g0/0',
+         'ipv6 address 2001:db8:12::1/64', 'exit', 'ipv6 route ::/0 g0/0 fe80::2', 'end')
+V6_R2 = ('conf t', 'ipv6 unicast-routing', 'int g0/1', 'ipv6 address 2001:db8:3::1/64', 'int g0/0',
+         'ipv6 address 2001:db8:12::2/64', 'ipv6 address fe80::2 link-local', 'exit',
+         'ipv6 route 2001:db8:1::/64 2001:db8:12::1', 'end')
+PC3_6 = '2001:db8:3:0:250:79ff:fe65:1'
+
+
+class Ipv6(unittest.TestCase):
+
+    def setUp(self):
+        lab(V6_LAB)
+
+    def test_parse_and_show_compressed(self):
+        ex('R1', 'conf t', 'int g0/1', 'ipv6 address 2001:0DB8:0000:0001:0000:0000:0000:0001/64')
+        out = ex('R1', 'show ipv6 interface brief')
+        self.assertIn('GigabitEthernet0/1     [up/up]\n    FE80::21E:13FF:FE60:2\n    2001:DB8:0:1::1\n', out)
+        self.assertIn('GigabitEthernet0/2     [administratively down/down]\n    unassigned\n', out)
+        self.assertIn(' ipv6 address 2001:DB8:0:1::1/64\n', ex('R1', 'show running-config'))
+
+    def test_eui64_and_link_local(self):
+        ex('R2', 'conf t', 'int g0/0', 'ipv6 address 2001:db8:12::/64 eui-64', 'ipv6 address fe80::2 link-local')
+        out = ex('R2', 'show ipv6 interface g0/0')
+        self.assertIn('link-local address is FE80::2 ', out)
+        self.assertIn('2001:DB8:12:0:21E:13FF:FE61:1, subnet is 2001:DB8:12::/64 [EUI]', out)
+        self.assertIn('% Invalid link-local address', ex('R2', 'conf t', 'int g0/0', 'ipv6 address 2001:db8::5 link-local'))
+
+    def test_overlap(self):
+        ex('R1', 'conf t', 'int g0/1', 'ipv6 address 2001:db8:1::1/64')
+        out = ex('R1', 'conf t', 'int g0/0', 'ipv6 address 2001:db8:1::2/64')
+        self.assertIn('% 2001:DB8:1::/64 is overlapping with 2001:DB8:1::/64 on GigabitEthernet0/1', out)
+
+    def test_slaac_needs_unicast_routing(self):
+        ex('R1', 'conf t', 'int g0/1', 'ipv6 address 2001:db8:1::1/64')
+        self.assertNotIn('IPv6 Address. .', ex('PC1', 'ipconfig'))
+        ex('R1', 'conf t', 'ipv6 unicast-routing')
+        out = ex('PC1', 'ipconfig')
+        self.assertIn('   IPv6 Address. . . . . . . . . . . : 2001:db8:1:0:250:79ff:fe63:1\n', out)
+        self.assertIn('   Default Gateway . . . . . . . . . : fe80::21e:13ff:fe60:2%12\n', out)
+        self.assertIn('Reply from 2001:db8:1::20: time<1ms', ex('PC1', 'ping 2001:db8:1::20'))
+
+    def test_static_routes_end_to_end(self):
+        ex('R1', *V6_R1)
+        self.assertIn('Destination host unreachable', ex('PC2', 'ping ' + PC3_6))
+        ex('R2', *V6_R2)
+        self.assertIn('Reply from %s: time<1ms' % PC3_6, ex('PC2', 'ping ' + PC3_6))
+        out = ex('R1', 'show ipv6 route')
+        self.assertIn('S   ::/0 [1/0]\n     via GigabitEthernet0/0, FE80::2\n', out)
+        self.assertIn('L   FF00::/8 [0/0]\n     via Null0, receive\n', out)
+        self.assertIn('S   2001:DB8:1::/64 [1/0]\n     via 2001:DB8:12::1\n', ex('R2', 'show ipv6 route static'))
+        self.assertIn('!!!!!', ex('R1', 'ping ' + PC3_6))
+        out = ex('PC1', 'tracert ' + PC3_6)
+        self.assertIn('  2    <1 ms    <1 ms    <1 ms  2001:db8:12::2 ', out)
+
+    def test_link_local_next_hop_needs_interface(self):
+        out = ex('R1', 'conf t', 'ipv6 route ::/0 fe80::2')
+        self.assertIn('% Interface has to be specified for a link-local nexthop', out)
+
+    def test_no_route(self):
+        ex('R1', 'conf t', 'int g0/1', 'ipv6 address 2001:db8:1::1/64')
+        self.assertIn('% No valid route for destination', ex('R1', 'ping 2001:db8:99::1'))
+
+    def test_pc_netsh(self):
+        out = ex('PC1', 'netsh interface ipv6 add address "Ethernet0" 2001:db8:1::10')
+        self.assertIn('Ok.', out)
+        ex('R1', 'conf t', 'int g0/1', 'ipv6 address 2001:db8:1::1/64')
+        self.assertIn('Reply from 2001:db8:1::1', ex('PC1', 'ping 2001:db8:1::1'))
+        self.assertIn('2001:db8:1::10', ex('PC1', 'ipconfig'))
+
+
 class Diagram(unittest.TestCase):
 
     def test_draws(self):

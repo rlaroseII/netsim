@@ -419,6 +419,9 @@ static int c_clear_mac(Session *s, char **v, int n, int neg)
 
 static int ping_common(Session *s, const char *dst, uint32_t src, int repeat)
 {
+    uint8_t a6[16];
+    if (strchr(dst, ':') && ip6_parse(dst, a6) == 0)
+        return ping6_common(s, dst, repeat);
     uint32_t ip;
     if (ip_parse(dst, &ip) < 0) {
         out(s, "% Unrecognized host or address, or protocol not running.\n\n");
@@ -1457,6 +1460,18 @@ const Cmd CMDS[] = {
     { EXEC, 0, "ping A.B.C.D source IF", "Send echo messages|Ping destination address or hostname|specify source address or name|", c_ping_src, 0 },
     { EXEC, 0, "ping A.B.C.D repeat <1-2147483647>", "Send echo messages|Ping destination address or hostname|specify repeat count|Repeat count", c_ping_rep, 0 },
     { EXEC, 0, "ping WORD", "Send echo messages|Ping destination address or hostname", c_ping, F_HIDDEN },
+    { EXEC, 0, "ping X:X:X:X::X", "Send echo messages|Ping destination address or hostname", c_ping6, 0 },
+    { EXEC, 0, "ping ipv6 X:X:X:X::X", "Send echo messages|IPv6 echo|Ping destination address or hostname", c_ping6, 0 },
+    { EXEC, 0, "traceroute X:X:X:X::X", "Trace route to destination|Trace route to destination address or hostname", c_trace6, 0 },
+    { EXEC, 0, "traceroute ipv6 X:X:X:X::X", "Trace route to destination|IPv6 trace|Trace route to destination address or hostname", c_trace6, 0 },
+    { EXEC, RTR, "show ipv6 interface", "Show running system information|IPv6 information|IPv6 interface status and configuration", sh_v6_int, 0 },
+    { EXEC, RTR, "show ipv6 interface IF", "Show running system information|IPv6 information|IPv6 interface status and configuration|", sh_v6_int, 0 },
+    { EXEC, RTR, "show ipv6 interface brief", "Show running system information|IPv6 information|IPv6 interface status and configuration|Brief summary", sh_v6_int_brief, 0 },
+    { EXEC, RTR, "show ipv6 route", "Show running system information|IPv6 information|Show IPv6 route table entries", sh_v6_route, 0 },
+    { EXEC, RTR, "show ipv6 route static", "Show running system information|IPv6 information|Show IPv6 route table entries|Static routes", sh_v6_route, 0 },
+    { EXEC, RTR, "show ipv6 route connected", "Show running system information|IPv6 information|Show IPv6 route table entries|Connected routes", sh_v6_route, 0 },
+    { EXEC, RTR, "show ipv6 route local", "Show running system information|IPv6 information|Show IPv6 route table entries|Local routes", sh_v6_route, 0 },
+    { EXEC, RTR, "show ipv6 neighbors", "Show running system information|IPv6 information|Show IPv6 neighbor cache entries", sh_v6_neighbors, 0 },
     { EXEC, 0, "traceroute A.B.C.D", "Trace route to destination|Trace route to destination address or hostname", c_trace, 0 },
     { EXEC, 0, "traceroute WORD", "Trace route to destination|Trace route to destination address or hostname", c_trace, F_HIDDEN },
     { EXEC, 0, "telnet A.B.C.D", "Open a telnet connection|IP address or hostname of a remote system", c_telnet, 0 },
@@ -1564,6 +1579,13 @@ const Cmd CMDS[] = {
     { CONF, 0, "aaa new-model", "", c_ignore, F_HIDDEN | F_NO },
     { CONF, 0, "ip cef", "", c_ignore, F_HIDDEN | F_NO },
     { CONF, 0, "ipv6 cef", "", c_ignore, F_HIDDEN | F_NO },
+    { CONF, RTR, "ipv6 unicast-routing", "Global IPv6 configuration commands|Enable unicast routing", c_v6_routing, F_NO },
+    { CONF, RTR, "ipv6 route X:X:X:X::X/<0-128> X:X:X:X::X", "Global IPv6 configuration commands|Configure static routes|IPv6 prefix|IPv6 address of next-hop", c_v6_route, F_NO },
+    { CONF, RTR, "ipv6 route X:X:X:X::X/<0-128> X:X:X:X::X <1-254>", "Global IPv6 configuration commands|Configure static routes|IPv6 prefix|IPv6 address of next-hop|Administrative distance", c_v6_route, F_NO },
+    { CONF, RTR, "ipv6 route X:X:X:X::X/<0-128> IF", "Global IPv6 configuration commands|Configure static routes|IPv6 prefix|", c_v6_route, F_NO },
+    { CONF, RTR, "ipv6 route X:X:X:X::X/<0-128> IF <1-254>", "Global IPv6 configuration commands|Configure static routes|IPv6 prefix||Administrative distance", c_v6_route, F_NO },
+    { CONF, RTR, "ipv6 route X:X:X:X::X/<0-128> IF X:X:X:X::X", "Global IPv6 configuration commands|Configure static routes|IPv6 prefix||IPv6 address of next-hop", c_v6_route, F_NO },
+    { CONF, RTR, "ipv6 route X:X:X:X::X/<0-128> IF X:X:X:X::X <1-254>", "Global IPv6 configuration commands|Configure static routes|IPv6 prefix||IPv6 address of next-hop|Administrative distance", c_v6_route, F_NO },
     { CONF, 0, "ip forward-protocol nd", "", c_ignore, F_HIDDEN },
     { CONF, 0, "ip http LINE", "", c_ignore, F_HIDDEN | F_NO },
     { CONF, 0, "control-plane", "", c_ignore, F_HIDDEN },
@@ -1738,6 +1760,12 @@ const Cmd CMDS[] = {
     { IFS, 0, "shutdown", "Shutdown the selected interface", c_shutdown, F_NO },
     { IFS, 0, "description LINE", "Interface specific description|Up to 240 characters describing this interface", c_description, F_NO },
     { IFS, 0, "description", "Interface specific description", c_description, F_ONLY_NO | F_HIDDEN },
+    { IFS, RTR, "ipv6 address X:X:X:X::X/<0-128>", "IPv6 interface subcommands|Configure IPv6 address on interface|IPv6 prefix", c_v6_address, F_NO },
+    { IFS, RTR, "ipv6 address X:X:X:X::X/<0-128> eui-64", "IPv6 interface subcommands|Configure IPv6 address on interface|IPv6 prefix|Use eui-64 interface identifier", c_v6_address, F_NO },
+    { IFS, RTR, "ipv6 address X:X:X:X::X link-local", "IPv6 interface subcommands|Configure IPv6 address on interface|IPv6 link-local address|Use link-local address", c_v6_address, F_NO },
+    { IFS, RTR, "ipv6 address autoconfig", "IPv6 interface subcommands|Configure IPv6 address on interface|Obtain address using autoconfiguration", c_v6_address, F_NO },
+    { IFS, RTR, "ipv6 address", "IPv6 interface subcommands|Configure IPv6 address on interface", c_v6_address, F_NO | F_HIDDEN },
+    { IFS, RTR, "ipv6 enable", "IPv6 interface subcommands|Enable IPv6 on interface", c_v6_address, F_NO },
     { IFS, 0, "ip address A.B.C.D A.B.C.D", "Interface Internet Protocol config commands|Set the IP address of an interface|IP address|IP subnet mask", c_ip_address, F_NO },
     { IFS, 0, "ip address", "Interface Internet Protocol config commands|Set the IP address of an interface", c_ip_address, F_ONLY_NO | F_HIDDEN },
     { IFS, 0, "speed 10", "Configure speed operation.|Force 10 Mbps operation", c_speed, F_NO },
@@ -1862,7 +1890,6 @@ static const char *NOSIM[] = {
     "U||show dhcp|Dynamic Host Configuration Protocol status",
     "U||show hosts|IP domain-name, lookup style, nameservers, and host table",
     "U||show inventory|Show the physical inventory",
-    "U||show ipv6|IPv6 information",
     "U||show lldp|LLDP information",
     "U||show logging|Show the contents of logging buffers",
     "U||show ntp|Network time protocol",
@@ -1886,7 +1913,6 @@ static const char *NOSIM[] = {
     "C||default|Set a command to its defaults",
     "C|S|errdisable|Error disable",
     "C||file|Adjust file system parameters",
-    "C||ipv6|Global IPv6 configuration commands",
     "C||key|Key management",
     "C||logging|Modify message logging facilities",
     "C||login|Enable secure login checking",
@@ -1907,7 +1933,6 @@ static const char *NOSIM[] = {
     "I||bandwidth|Set bandwidth informational parameter",
     "I||cdp|CDP interface subcommands",
     "I||delay|Specify interface throughput delay",
-    "I||ipv6|IPv6 interface subcommands",
     "I||keepalive|Enable keepalive",
     "I||load-interval|Specify interval for load calculation for an interface",
     "I||mac-address|Manually set interface MAC address",
