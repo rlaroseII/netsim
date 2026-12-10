@@ -666,6 +666,7 @@ static void run_cmd(Session *s, Parse *p, int neg)
         if_snapshot(before);
     }
     void *ob = ospf_snapshot();
+    hsrp_snapshot();
     c->fn(s, p->v, p->nv, neg);
     if (before) {
         if_report(before);
@@ -674,6 +675,7 @@ static void run_cmd(Session *s, Parse *p, int neg)
     ospf_report(ob);
     stp_changed();
     stp_guards();
+    hsrp_report();
 }
 
 /* exec mode: a word that is no command is a host to telnet to */

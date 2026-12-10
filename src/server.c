@@ -136,6 +136,13 @@ void server_broadcast(Device *d, const char *msg)
     localtime_r(&tv.tv_sec, &tm);
     char ts[64];
     strftime(ts, sizeof ts, "*%b %e %H:%M:%S", &tm);
+    {
+        char stamped[700];
+        snprintf(stamped, sizeof stamped, "%s.%03ld: %s", ts, (long)tv.tv_usec / 1000, msg);
+        log_deliver(d, stamped, msg);
+    }
+    if (!log_console_ok(d, msg))
+        return;
     for (int i = 0; i < nclients; i++) {
         Client *c = &clients[i];
         if (c->kind != C_CONSOLE || c->dev != dev_index(d) || !c->s || c->s->pc)
@@ -463,6 +470,7 @@ static void first_line(Client *c, char *line)
         unsigned char *before = xmalloc((size_t)(LAB.ndev ? LAB.ndev : 1) * MAX_IF);
         if_snapshot(before);
         void *ob = ospf_snapshot();
+        hsrp_snapshot();
         int rc = !strcmp(cmd, "PLUG") ? (got == 4 ? lab_cable(a, ia, b, ib, err, sizeof err)
                                                   : (snprintf(err, sizeof err, "plug DEV PORT DEV PORT"), -1))
                                       : (got >= 2 ? lab_cable(a, ia, NULL, NULL, err, sizeof err)
@@ -471,6 +479,7 @@ static void first_line(Client *c, char *line)
         if_report(before);
         ospf_report(ob);
         stp_guards();
+        hsrp_report();
         free(before);
         reply(c, rc < 0 ? "ERR %s\n" : "OK\n", err);
         c->done = 1;

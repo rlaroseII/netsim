@@ -123,6 +123,7 @@ static void iface_text(Buf *b, const Device *d, int i)
         if (f->nonegotiate)
             buf_adds(b, " switchport nonegotiate\n");
         l2_if_text(b, d, i);
+        snoop_if_text(b, d, i);
         if (f->shutdown)
             buf_adds(b, " shutdown\n");
         if (f->duplex[0])
@@ -152,6 +153,7 @@ static void iface_text(Buf *b, const Device *d, int i)
     if (f->nat)
         buf_printf(b, " ip nat %s\n", f->nat == NAT_INSIDE ? "inside" : "outside");
     ospf_if_text(b, d, i);
+    hsrp_if_text(b, d, i);
     if (f->shutdown)
         buf_adds(b, " shutdown\n");
     if (f->kind == IF_PHYS && d->type == DEV_ROUTER) {
@@ -159,6 +161,8 @@ static void iface_text(Buf *b, const Device *d, int i)
         buf_printf(b, " speed %s\n", f->speed[0] ? f->speed : "auto");
     }
     v6_if_text(b, d, i);
+    if (f->cdp_off)
+        buf_adds(b, " no cdp enable\n");
     buf_adds(b, "!\n");
 }
 
@@ -173,6 +177,7 @@ char *config_text(Device *d)
     buf_adds(&b, "service timestamps debug datetime msec\nservice timestamps log datetime msec\n");
     buf_printf(&b, "%sservice password-encryption\n", d->password_encryption ? "" : "no ");
     buf_printf(&b, "!\nhostname %s\n!\nboot-start-marker\nboot-end-marker\n!\n", d->hostname);
+    logging_top_text(&b, d);
     if (d->enable_secret || d->enable_password) {
         if (d->enable_secret)
             buf_printf(&b, "enable secret 5 %s\n", d->enable_secret);
@@ -187,6 +192,8 @@ char *config_text(Device *d)
         buf_adds(&b, "!\n");
     }
     buf_adds(&b, "no aaa new-model\n");
+    clock_text(&b, d);
+    login_text(&b, d);
     users_config_text(&b, d);
     if (d->nexcl || d->npools || d->dhcp_service_off)
         buf_adds(&b, "!\n");
@@ -198,11 +205,16 @@ char *config_text(Device *d)
         buf_adds(&b, sw ? "no ip domain-lookup\n" : "no ip domain lookup\n");
     if (d->domain_name)
         buf_printf(&b, sw ? "ip domain-name %s\n" : "ip domain name %s\n", d->domain_name);
+    dns_text(&b, d);
+    if (sw)
+        snoop_text(&b, d);
     if (!sw)
         buf_adds(&b, d->v6_routing ? "ip cef\nipv6 unicast-routing\nipv6 cef\n" : "ip cef\nno ipv6 cef\n");
     buf_adds(&b, "!\n");
     if (!d->cdp)
         buf_adds(&b, "no cdp run\n!\n");
+    if (d->lldp)
+        buf_adds(&b, "lldp run\n!\n");
     if (sw) {
         stp_config_text(&b, d);
         buf_adds(&b, "!\nvlan internal allocation policy ascending\n!\n");
@@ -231,6 +243,8 @@ char *config_text(Device *d)
             acl_config_text(&b, d);
             buf_adds(&b, "!\n");
         }
+        logging_host_text(&b, d);
+        snmp_text(&b, d);
     } else {
         ospf_text(&b, d);
         buf_adds(&b, "ip forward-protocol nd\n!\nno ip http server\nno ip http secure-server\n!\n");
@@ -260,6 +274,8 @@ char *config_text(Device *d)
             acl_config_text(&b, d);
             buf_adds(&b, "!\n");
         }
+        logging_host_text(&b, d);
+        snmp_text(&b, d);
         buf_adds(&b, "control-plane\n!\n");
     }
     if (d->banner_motd)
@@ -273,8 +289,9 @@ char *config_text(Device *d)
         line_text(&b, d, &d->vty, "line vty 5 15", 1);
     buf_adds(&b, "!\n");
     if (!sw)
-        buf_adds(&b, "scheduler allocate 20000 1000\n!\n");
-    buf_adds(&b, "end\n");
+        buf_adds(&b, "scheduler allocate 20000 1000\n");
+    ntp_text(&b, d);
+    buf_adds(&b, "!\nend\n");
     return buf_take(&b);
 }
 
@@ -384,8 +401,8 @@ static void show_one_if(Session *s, int i)
     if (f->kind == IF_PHYS) {
         out(s, "  Keepalive set (10 sec)\n");
         int up = if_link_up(d, i);
-        const char *dup = f->duplex[0] ? (!strcmp(f->duplex, "full") ? "Full-duplex" : "Half-duplex")
-                          : up ? "Full-duplex" : "Auto-duplex";
+        const char *dup = f->duplex[0] && strcmp(f->duplex, "auto") ? (!strcmp(f->duplex, "full") ? "Full-duplex" : "Half-duplex")
+                          : up ? (eff_duplex_full(d, i) ? "Full-duplex" : "Half-duplex") : "Auto-duplex";
         const char *spd = f->speed[0] ? f->speed : up ? media(d, f) : NULL;
         if (spd)
             outf(s, "  %s, %sMb/s, media type is 10/100%sBaseTX\n", dup, spd, gig ? "/1000" : "");
@@ -399,17 +416,26 @@ static void show_one_if(Session *s, int i)
                "  Queueing strategy: fifo\n"
                "  Output queue: 0/40 (size/max)\n"
                "  5 minute input rate 0 bits/sec, 0 packets/sec\n"
-               "  5 minute output rate 0 bits/sec, 0 packets/sec\n"
-               "     0 packets input, 0 bytes, 0 no buffer\n"
-               "     Received 0 broadcasts (0 multicasts)\n"
-               "     0 runts, 0 giants, 0 throttles \n"
-               "     0 input errors, 0 CRC, 0 frame, 0 overrun, 0 ignored\n"
-               "     0 watchdog, 0 multicast, 0 pause input\n"
-               "     0 input packets with dribble condition detected\n"
-               "     0 packets output, 0 bytes, 0 underruns\n"
-               "     0 output errors, 0 collisions, 0 interface resets\n"
-               "     0 unknown protocol drops\n"
-               "     0 babbles, 0 late collision, 0 deferred\n"
+               "  5 minute output rate 0 bits/sec, 0 packets/sec\n");
+        /* a duplex mismatch: the half side counts late collisions, the full side CRC errors */
+        long e = 0;
+        if (duplex_mismatch(d, i))
+            e = 7 + 3 * (long)(f->duplex_since ? time(NULL) - f->duplex_since : 0);
+        int half = !eff_duplex_full(d, i);
+        long crc = e && !half ? e : 0, late = e && half ? e : 0;
+        outf(s, "     %ld packets input, %ld bytes, 0 no buffer\n", 40 + 2 * e, (40 + 2 * e) * 64);
+        outf(s, "     Received 12 broadcasts (0 multicasts)\n"
+                "     %ld runts, 0 giants, 0 throttles \n"
+                "     %ld input errors, %ld CRC, %ld frame, 0 overrun, 0 ignored\n"
+                "     0 watchdog, 0 multicast, 0 pause input\n"
+                "     0 input packets with dribble condition detected\n",
+             crc / 3, crc, crc, crc / 2);
+        outf(s, "     %ld packets output, %ld bytes, 0 underruns\n"
+                "     %ld output errors, %ld collisions, 0 interface resets\n"
+                "     0 unknown protocol drops\n"
+                "     0 babbles, %ld late collision, 0 deferred\n",
+             40 + e, (40 + e) * 64, late, late * 2, late);
+        out(s, 
                "     0 lost carrier, 0 no carrier, 0 pause output\n"
                "     0 output buffer failures, 0 output buffers swapped out\n");
     } else {
@@ -564,7 +590,7 @@ int sh_int_status(Session *s, char **v, int n, int neg)
         if (f->duplex[0])
             snprintf(dup, sizeof dup, "%s", f->duplex);
         else
-            snprintf(dup, sizeof dup, "%s", up ? "a-full" : "auto");
+            snprintf(dup, sizeof dup, "%s", up ? (eff_duplex_full(d, i) ? "a-full" : "a-half") : "auto");
         if (f->speed[0])
             snprintf(spd, sizeof spd, "%s", f->speed);
         else if (up)

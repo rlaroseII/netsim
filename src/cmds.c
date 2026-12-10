@@ -417,16 +417,34 @@ static int c_clear_mac(Session *s, char **v, int n, int neg)
 
 /* --- ping and traceroute ----------------------------------------------------------------- */
 
+/* a name: the host table, then the name servers (IOS says which it asked) */
+int resolve_name(Session *s, const char *name, uint32_t *ip)
+{
+    Device *d = D(s);
+    uint32_t srv;
+    int rc = dns_resolve(d, name, ip, &srv);
+    char sv[16] = "255.255.255.255";
+    if (srv)
+        ip_str(srv, sv);
+    if (rc == 0) {
+        if (srv)
+            outf(s, "Translating \"%s\"...domain server (%s) [OK]\n\n", name, sv);
+        return 0;
+    }
+    if (d->domain_lookup)
+        outf(s, "Translating \"%s\"...domain server (%s)\n", name, sv);
+    out(s, "% Unrecognized host or address, or protocol not running.\n\n");
+    return -1;
+}
+
 static int ping_common(Session *s, const char *dst, uint32_t src, int repeat)
 {
     uint8_t a6[16];
     if (strchr(dst, ':') && ip6_parse(dst, a6) == 0)
         return ping6_common(s, dst, repeat);
     uint32_t ip;
-    if (ip_parse(dst, &ip) < 0) {
-        out(s, "% Unrecognized host or address, or protocol not running.\n\n");
+    if (ip_parse(dst, &ip) < 0 && resolve_name(s, dst, &ip) < 0)
         return 0;
-    }
     char ipb[16], sb[16];
     ip_str(ip, ipb);
     out(s, "Type escape sequence to abort.\n");
@@ -812,6 +830,8 @@ static int c_domain_name(Session *s, char **v, int n, int neg)
 static int c_enable_secret(Session *s, char **v, int n, int neg)
 {
     Device *d = D(s);
+    if (!neg && !(n == 4 && !strcmp(v[2], "5")) && pw_too_short(s, v[n - 1]))
+        return 0;
     free(d->enable_secret);
     d->enable_secret = NULL;
     if (!neg) {
@@ -837,6 +857,8 @@ static int c_enable_secret(Session *s, char **v, int n, int neg)
 static int c_enable_password(Session *s, char **v, int n, int neg)
 {
     Device *d = D(s);
+    if (!neg && !(n == 4 && !strcmp(v[2], "7")) && pw_too_short(s, v[n - 1]))
+        return 0;
     free(d->enable_password);
     d->enable_password = NULL;
     d->enable_password_enc = 0;
@@ -1232,6 +1254,8 @@ static Line *L(Session *s)
 static int c_password(Session *s, char **v, int n, int neg)
 {
     Line *l = L(s);
+    if (!neg && !(n == 3 && !strcmp(v[1], "7")) && pw_too_short(s, line_from_word(1)))
+        return 0;
     free(l->password);
     l->password = NULL;
     l->pw_enc = 0;
@@ -1476,6 +1500,7 @@ const Cmd CMDS[] = {
     { EXEC, 0, "traceroute WORD", "Trace route to destination|Trace route to destination address or hostname", c_trace, F_HIDDEN },
     { EXEC, 0, "telnet A.B.C.D", "Open a telnet connection|IP address or hostname of a remote system", c_telnet, 0 },
     { EXEC, 0, "telnet WORD", "Open a telnet connection|IP address or hostname of a remote system", c_telnet, F_HIDDEN },
+    { EXEC, 0, "ssh -l WORD WORD", "Open a secure shell client connection|Log in using this user name|Login name|IP address or hostname of a remote system", c_ssh, F_HIDDEN },
     { EXEC, 0, "ssh -l WORD A.B.C.D", "Open a secure shell client connection|Log in using this user name|Login name|IP address or hostname of a remote system", c_ssh, 0 },
     { EXEC, 0, "ssh -v <1-2> -l WORD A.B.C.D", "Open a secure shell client connection|Specify SSH Protocol Version|Protocol Version|Log in using this user name|Login name|IP address or hostname of a remote system", c_ssh, 0 },
     { EXEC, 0, "show privilege", "Show running system information|Show current privilege level", sh_privilege, 0 },
@@ -1524,7 +1549,24 @@ const Cmd CMDS[] = {
     { EXEC, 0, "show history", "Show running system information|Display the session command history", sh_history, 0 },
     { EXEC, 0, "show cdp neighbors", "Show running system information|CDP information|CDP neighbor entries", sh_cdp, 0 },
     { EXEC, 0, "show cdp neighbors detail", "Show running system information|CDP information|CDP neighbor entries|Show detailed information", sh_cdp, 0 },
-    { EXEC, 0, "show clock", "Show running system information|Display the system clock", sh_clock, 0 },
+    { EXEC, 0, "show clock", "Show running system information|Display the system clock", sh_clock_tz, 0 },
+    { EXEC, 0, "show logging", "Show running system information|Show the contents of logging buffers", sh_logging, 0 },
+    { EXEC, 0, "show ntp associations", "Show running system information|Network time protocol|NTP associations", sh_ntp_assoc, 0 },
+    { EXEC, 0, "show ntp status", "Show running system information|Network time protocol|NTP status", sh_ntp_status, 0 },
+    { EXEC, 0, "show snmp", "Show running system information|snmp statistics", sh_snmp, 0 },
+    { EXEC, 0, "show snmp community", "Show running system information|snmp statistics|show snmp communities", sh_snmp, 0 },
+    { EXEC, 0, "show snmp location", "Show running system information|snmp statistics|show snmp location", sh_snmp, 0 },
+    { EXEC, 0, "show snmp contact", "Show running system information|snmp statistics|show snmp contact", sh_snmp, 0 },
+    { EXEC, 0, "show hosts", "Show running system information|IP domain-name, lookup style, nameservers, and host table", sh_hosts, 0 },
+    { EXEC, 0, "show lldp", "Show running system information|LLDP information", sh_lldp, 0 },
+    { EXEC, 0, "show lldp neighbors", "Show running system information|LLDP information|LLDP neighbor entries", sh_lldp, 0 },
+    { EXEC, 0, "show lldp neighbors detail", "Show running system information|LLDP information|LLDP neighbor entries|Show detailed information", sh_lldp, 0 },
+    { EXEC, 0, "show login", "Show running system information|Display Secure Login Configurations and State", sh_login, 0 },
+    { EXEC, RTR, "show standby", "Show running system information|HSRP information", sh_standby, 0 },
+    { EXEC, RTR, "show standby brief", "Show running system information|HSRP information|Brief output", sh_standby, 0 },
+    { EXEC, SWI, "show ip dhcp snooping", "Show running system information|IP information|Show items in the DHCP database|DHCP snooping", sh_snoop, 0 },
+    { EXEC, SWI, "show ip dhcp snooping binding", "Show running system information|IP information|Show items in the DHCP database|DHCP snooping|DHCP snooping binding table", sh_snoop, 0 },
+    { EXEC, SWI, "show ip arp inspection", "Show running system information|IP information|ARP|Show ARP Inspection", sh_dai, 0 },
     { EXEC, SWI, "show flash:", "Show running system information|display information about flash: file system", sh_flash, 0 },
 
     /* global configuration */
@@ -1570,6 +1612,76 @@ const Cmd CMDS[] = {
     { CONF, 0, "line console <0-0>", "Configure a terminal line|Primary terminal line|First Line number", c_line, 0 },
     { CONF, 0, "line vty <0-15>", "Configure a terminal line|Virtual terminal|First Line number", c_line, 0 },
     { CONF, 0, "line vty <0-15> <1-15>", "Configure a terminal line|Virtual terminal|First Line number|Last Line number", c_line, 0 },
+    { CONF, 0, "logging host A.B.C.D", "Modify message logging facilities|Set syslog server IP address and parameters|IP address of the syslog server", c_logging, F_NO },
+    { CONF, 0, "logging A.B.C.D", "Modify message logging facilities|IP address of the logging host", c_logging, F_NO },
+    { CONF, 0, "logging buffered", "Modify message logging facilities|Set buffered logging parameters", c_logging, F_NO },
+    { CONF, 0, "logging buffered <4096-2147483647>", "Modify message logging facilities|Set buffered logging parameters|Logging buffer size", c_logging, F_NO },
+    { CONF, 0, "logging console", "Modify message logging facilities|Set console logging parameters", c_logging, F_NO },
+    { CONF, 0, "logging trap", "Modify message logging facilities|Set syslog server logging level", c_logging, F_NO },
+    { CONF, 0, "logging trap emergencies", "Modify message logging facilities|Set syslog server logging level|System is unusable                (severity=0)", c_logging, F_NO },
+    { CONF, 0, "logging console emergencies", "Modify message logging facilities|Set console logging parameters|System is unusable                (severity=0)", c_logging, F_NO },
+    { CONF, 0, "logging buffered emergencies", "Modify message logging facilities|Set buffered logging parameters|System is unusable                (severity=0)", c_logging, F_NO },
+    { CONF, 0, "logging buffered <4096-2147483647> emergencies", "Modify message logging facilities|Set buffered logging parameters|Logging buffer size|System is unusable                (severity=0)", c_logging, F_NO },
+    { CONF, 0, "logging trap alerts", "Modify message logging facilities|Set syslog server logging level|Immediate action needed           (severity=1)", c_logging, F_NO },
+    { CONF, 0, "logging console alerts", "Modify message logging facilities|Set console logging parameters|Immediate action needed           (severity=1)", c_logging, F_NO },
+    { CONF, 0, "logging buffered alerts", "Modify message logging facilities|Set buffered logging parameters|Immediate action needed           (severity=1)", c_logging, F_NO },
+    { CONF, 0, "logging buffered <4096-2147483647> alerts", "Modify message logging facilities|Set buffered logging parameters|Logging buffer size|Immediate action needed           (severity=1)", c_logging, F_NO },
+    { CONF, 0, "logging trap critical", "Modify message logging facilities|Set syslog server logging level|Critical conditions               (severity=2)", c_logging, F_NO },
+    { CONF, 0, "logging console critical", "Modify message logging facilities|Set console logging parameters|Critical conditions               (severity=2)", c_logging, F_NO },
+    { CONF, 0, "logging buffered critical", "Modify message logging facilities|Set buffered logging parameters|Critical conditions               (severity=2)", c_logging, F_NO },
+    { CONF, 0, "logging buffered <4096-2147483647> critical", "Modify message logging facilities|Set buffered logging parameters|Logging buffer size|Critical conditions               (severity=2)", c_logging, F_NO },
+    { CONF, 0, "logging trap errors", "Modify message logging facilities|Set syslog server logging level|Error conditions                  (severity=3)", c_logging, F_NO },
+    { CONF, 0, "logging console errors", "Modify message logging facilities|Set console logging parameters|Error conditions                  (severity=3)", c_logging, F_NO },
+    { CONF, 0, "logging buffered errors", "Modify message logging facilities|Set buffered logging parameters|Error conditions                  (severity=3)", c_logging, F_NO },
+    { CONF, 0, "logging buffered <4096-2147483647> errors", "Modify message logging facilities|Set buffered logging parameters|Logging buffer size|Error conditions                  (severity=3)", c_logging, F_NO },
+    { CONF, 0, "logging trap warnings", "Modify message logging facilities|Set syslog server logging level|Warning conditions                (severity=4)", c_logging, F_NO },
+    { CONF, 0, "logging console warnings", "Modify message logging facilities|Set console logging parameters|Warning conditions                (severity=4)", c_logging, F_NO },
+    { CONF, 0, "logging buffered warnings", "Modify message logging facilities|Set buffered logging parameters|Warning conditions                (severity=4)", c_logging, F_NO },
+    { CONF, 0, "logging buffered <4096-2147483647> warnings", "Modify message logging facilities|Set buffered logging parameters|Logging buffer size|Warning conditions                (severity=4)", c_logging, F_NO },
+    { CONF, 0, "logging trap notifications", "Modify message logging facilities|Set syslog server logging level|Normal but significant conditions (severity=5)", c_logging, F_NO },
+    { CONF, 0, "logging console notifications", "Modify message logging facilities|Set console logging parameters|Normal but significant conditions (severity=5)", c_logging, F_NO },
+    { CONF, 0, "logging buffered notifications", "Modify message logging facilities|Set buffered logging parameters|Normal but significant conditions (severity=5)", c_logging, F_NO },
+    { CONF, 0, "logging buffered <4096-2147483647> notifications", "Modify message logging facilities|Set buffered logging parameters|Logging buffer size|Normal but significant conditions (severity=5)", c_logging, F_NO },
+    { CONF, 0, "logging trap informational", "Modify message logging facilities|Set syslog server logging level|Informational messages            (severity=6)", c_logging, F_NO },
+    { CONF, 0, "logging console informational", "Modify message logging facilities|Set console logging parameters|Informational messages            (severity=6)", c_logging, F_NO },
+    { CONF, 0, "logging buffered informational", "Modify message logging facilities|Set buffered logging parameters|Informational messages            (severity=6)", c_logging, F_NO },
+    { CONF, 0, "logging buffered <4096-2147483647> informational", "Modify message logging facilities|Set buffered logging parameters|Logging buffer size|Informational messages            (severity=6)", c_logging, F_NO },
+    { CONF, 0, "logging trap debugging", "Modify message logging facilities|Set syslog server logging level|Debugging messages                (severity=7)", c_logging, F_NO },
+    { CONF, 0, "logging console debugging", "Modify message logging facilities|Set console logging parameters|Debugging messages                (severity=7)", c_logging, F_NO },
+    { CONF, 0, "logging buffered debugging", "Modify message logging facilities|Set buffered logging parameters|Debugging messages                (severity=7)", c_logging, F_NO },
+    { CONF, 0, "logging buffered <4096-2147483647> debugging", "Modify message logging facilities|Set buffered logging parameters|Logging buffer size|Debugging messages                (severity=7)", c_logging, F_NO },
+    { CONF, 0, "logging trap <0-7>", "Modify message logging facilities|Set syslog server logging level|Logging severity level", c_logging, F_NO },
+    { CONF, 0, "logging console <0-7>", "Modify message logging facilities|Set console logging parameters|Logging severity level", c_logging, F_NO },
+    { CONF, 0, "ntp master", "Configure NTP|Act as NTP master clock", c_ntp, F_NO },
+    { CONF, 0, "ntp master <1-15>", "Configure NTP|Act as NTP master clock|Stratum number", c_ntp, F_NO },
+    { CONF, 0, "ntp server A.B.C.D", "Configure NTP|Configure NTP server|IP address of peer", c_ntp, F_NO },
+    { CONF, 0, "clock timezone WORD WORD", "Configure time-of-day clock|Configure time zone|name of time zone|Hours offset from UTC", c_clock_tz, F_NO },
+    { CONF, 0, "clock timezone WORD WORD <0-59>", "Configure time-of-day clock|Configure time zone|name of time zone|Hours offset from UTC|Minutes offset from UTC", c_clock_tz, F_NO },
+    { CONF, 0, "clock timezone", "Configure time-of-day clock|Configure time zone", c_clock_tz, F_ONLY_NO | F_HIDDEN },
+    { CONF, 0, "snmp-server community WORD RO", "Modify SNMP engine parameters|Enable SNMP; set community string and access privs|SNMP community string|Read-only access with this community string", c_snmp, F_NO },
+    { CONF, 0, "snmp-server community WORD RW", "Modify SNMP engine parameters|Enable SNMP; set community string and access privs|SNMP community string|Read-write access with this community string", c_snmp, F_NO },
+    { CONF, 0, "snmp-server community WORD RO WORD", "Modify SNMP engine parameters|Enable SNMP; set community string and access privs|SNMP community string|Read-only access with this community string|Std IP accesslist allowing access with this community string", c_snmp, F_NO },
+    { CONF, 0, "snmp-server community WORD RW WORD", "Modify SNMP engine parameters|Enable SNMP; set community string and access privs|SNMP community string|Read-write access with this community string|Std IP accesslist allowing access with this community string", c_snmp, F_NO },
+    { CONF, 0, "snmp-server community WORD", "Modify SNMP engine parameters|Enable SNMP; set community string and access privs|SNMP community string", c_snmp, F_NO },
+    { CONF, 0, "snmp-server location LINE", "Modify SNMP engine parameters|Text for mib object sysLocation|The physical location of this node", c_snmp, F_NO },
+    { CONF, 0, "snmp-server contact LINE", "Modify SNMP engine parameters|Text for mib object sysContact|identification of the contact person for this managed node", c_snmp, F_NO },
+    { CONF, 0, "snmp-server host A.B.C.D version 2c WORD", "Modify SNMP engine parameters|Specify hosts to receive SNMP notifications|IP address of SNMP notification host|SNMP version to use for notification messages|Use the SNMPv2c security model|SNMPv1/v2c community string or SNMPv3 user name", c_snmp, F_NO },
+    { CONF, 0, "snmp-server host A.B.C.D WORD", "Modify SNMP engine parameters|Specify hosts to receive SNMP notifications|IP address of SNMP notification host|SNMPv1/v2c community string or SNMPv3 user name", c_snmp, F_NO },
+    { CONF, 0, "snmp-server enable traps", "Modify SNMP engine parameters|Enable SNMP Traps or Informs|Enable SNMP Traps", c_snmp, F_NO },
+    { CONF, 0, "ip name-server A.B.C.D", "Global IP configuration subcommands|Specify address of name server to use|Domain server IP address (maximum of 6)", c_name_server, F_NO },
+    { CONF, 0, "ip name-server A.B.C.D A.B.C.D", "Global IP configuration subcommands|Specify address of name server to use|Domain server IP address (maximum of 6)|Domain server IP address (maximum of 6)", c_name_server, F_NO },
+    { CONF, 0, "ip name-server", "Global IP configuration subcommands|Specify address of name server to use", c_name_server, F_ONLY_NO | F_HIDDEN },
+    { CONF, 0, "ip host WORD A.B.C.D", "Global IP configuration subcommands|Add an entry to the ip hostname table|Name of host|Host IP address", c_ip_host, F_NO },
+    { CONF, 0, "ip host WORD", "Global IP configuration subcommands|Add an entry to the ip hostname table|Name of host", c_ip_host, F_ONLY_NO | F_HIDDEN },
+    { CONF, 0, "lldp run", "LLDP configuration|Enable LLDP", c_lldp, F_NO },
+    { CONF, 0, "security passwords min-length <0-16>", "Infra Security CLIs|Password security configuration|Minimum length of passwords|Minimum length of all user/enable passwords", c_pw_min, F_NO },
+    { CONF, 0, "security passwords min-length", "Infra Security CLIs|Password security configuration|Minimum length of passwords", c_pw_min, F_ONLY_NO | F_HIDDEN },
+    { CONF, 0, "login block-for <1-65535> attempts <1-65535> within <1-65535>", "Enable secure login checking|Set quiet-mode active time period|Quiet-mode time period in seconds|Set max number of fail attempts|Max number of fail attempts|Watch period for repeated login failures|Watch period in seconds", c_block_for, F_NO },
+    { CONF, 0, "login block-for", "Enable secure login checking|Set quiet-mode active time period", c_block_for, F_ONLY_NO | F_HIDDEN },
+    { CONF, SWI, "ip dhcp snooping", "Global IP configuration subcommands|Dynamic Host Configuration Protocol|DHCP Snooping", c_snoop, F_NO },
+    { CONF, SWI, "ip dhcp snooping vlan WORD", "Global IP configuration subcommands|Dynamic Host Configuration Protocol|DHCP Snooping|DHCP Snooping vlan|DHCP Snooping vlan first number or vlan range,example: 1,3-5,7,9-11", c_snoop, F_NO },
+    { CONF, SWI, "ip dhcp snooping information option", "Global IP configuration subcommands|Dynamic Host Configuration Protocol|DHCP Snooping|DHCP Snooping information|DHCP Snooping information option", c_snoop, F_NO },
+    { CONF, SWI, "ip arp inspection vlan WORD", "Global IP configuration subcommands|Arp|Arp Inspection configuration|Enable/Disable ARP Inspection on vlans|vlan range, example: 1,3-5,7,9-11", c_dai, F_NO },
     { CONF, 0, "cdp run", "Global CDP configuration subcommands|", c_cdp, F_NO },
     /* what show running-config prints and copy start run reads back */
     { CONF, 0, "version WORD", "", c_ignore, F_HIDDEN },
@@ -1766,6 +1878,18 @@ const Cmd CMDS[] = {
     { IFS, RTR, "ipv6 address autoconfig", "IPv6 interface subcommands|Configure IPv6 address on interface|Obtain address using autoconfiguration", c_v6_address, F_NO },
     { IFS, RTR, "ipv6 address", "IPv6 interface subcommands|Configure IPv6 address on interface", c_v6_address, F_NO | F_HIDDEN },
     { IFS, RTR, "ipv6 enable", "IPv6 interface subcommands|Enable IPv6 on interface", c_v6_address, F_NO },
+    { IFS, SWI, "ip dhcp snooping trust", "Interface Internet Protocol config commands|Dynamic Host Configuration Protocol|DHCP Snooping configuration|DHCP Snooping trust config", c_snoop_if, F_NO },
+    { IFS, SWI, "ip dhcp snooping limit rate <1-2048>", "Interface Internet Protocol config commands|Dynamic Host Configuration Protocol|DHCP Snooping configuration|DHCP Snooping limit|DHCP Snooping limit rate|DHCP snooping rate limit", c_snoop_if, F_NO },
+    { IFS, SWI, "ip arp inspection trust", "Interface Internet Protocol config commands|Arp|Arp Inspection configuration|Configure Trust state", c_snoop_if, F_NO },
+    { IFS, 0, "cdp enable", "CDP interface subcommands|Enable CDP on interface", c_cdp_enable, F_NO },
+    { IFS, RTR, "standby <0-4095> ip A.B.C.D", "HSRP interface configuration commands|group number|Enable HSRP IPv4 and set the virtual IP address|Virtual IP address", c_standby, F_NO },
+    { IFS, RTR, "standby ip A.B.C.D", "HSRP interface configuration commands|Enable HSRP IPv4 and set the virtual IP address|Virtual IP address", c_standby, F_NO },
+    { IFS, RTR, "standby <0-4095> priority <0-255>", "HSRP interface configuration commands|group number|Priority level|Priority value", c_standby, F_NO },
+    { IFS, RTR, "standby priority <0-255>", "HSRP interface configuration commands|Priority level|Priority value", c_standby, F_NO },
+    { IFS, RTR, "standby <0-4095> preempt", "HSRP interface configuration commands|group number|Overthrow lower priority Active routers", c_standby, F_NO },
+    { IFS, RTR, "standby preempt", "HSRP interface configuration commands|Overthrow lower priority Active routers", c_standby, F_NO },
+    { IFS, RTR, "standby version <1-2>", "HSRP interface configuration commands|HSRP version|Version", c_standby, F_NO },
+    { IFS, RTR, "standby <0-4095> ip", "HSRP interface configuration commands|group number|Enable HSRP IPv4 and set the virtual IP address", c_standby, F_ONLY_NO | F_HIDDEN },
     { IFS, 0, "ip address A.B.C.D A.B.C.D", "Interface Internet Protocol config commands|Set the IP address of an interface|IP address|IP subnet mask", c_ip_address, F_NO },
     { IFS, 0, "ip address", "Interface Internet Protocol config commands|Set the IP address of an interface", c_ip_address, F_ONLY_NO | F_HIDDEN },
     { IFS, 0, "speed 10", "Configure speed operation.|Force 10 Mbps operation", c_speed, F_NO },
@@ -1888,16 +2012,11 @@ static const char *NOSIM[] = {
     "U||show controllers|Interface controller status",
     "U||show debugging|State of each debugging option",
     "U||show dhcp|Dynamic Host Configuration Protocol status",
-    "U||show hosts|IP domain-name, lookup style, nameservers, and host table",
     "U||show inventory|Show the physical inventory",
-    "U||show lldp|LLDP information",
-    "U||show logging|Show the contents of logging buffers",
-    "U||show ntp|Network time protocol",
     "U||show processes|Active process statistics",
     "U||show protocols|Active network routing protocols",
     "U||show sessions|Information about Telnet connections",
     "U||show ssh|Status of SSH server connections",
-    "U||show standby|Hot standby protocol information",
     "U||show tech-support|Show system information for Tech-Support",
     "U||show terminal|Display terminal configuration parameters",
     "U|S|show vtp|VTP information",
@@ -1908,30 +2027,22 @@ static const char *NOSIM[] = {
     "C||alias|Create command alias",
     "C||archive|Archive the configuration",
     "C||boot|Modify system boot parameters",
-    "C||clock|Configure time-of-day clock",
     "C|R|config-register|Define the configuration register",
     "C||default|Set a command to its defaults",
     "C|S|errdisable|Error disable",
     "C||file|Adjust file system parameters",
     "C||key|Key management",
-    "C||logging|Modify message logging facilities",
-    "C||login|Enable secure login checking",
     "C|S|mac|Global MAC configuration subcommands",
-    "C||ntp|Configure NTP",
     "C||privilege|Command privilege parameters",
     "C|R|router eigrp|Enhanced Interior Gateway Routing Protocol (EIGRP)",
     "C|R|router rip|Routing Information Protocol (RIP)",
     "C|R|router bgp|Border Gateway Protocol (BGP)",
-    "C||snmp-server|Modify SNMP engine parameters",
     "C|S|vtp|Configure global VTP state",
     "C||ip ftp|FTP configuration commands",
-    "C||ip host|Add an entry to the ip hostname table",
-    "C||ip name-server|Specify address of name server to use",
     "C||ip routing|Enable IP routing",
     "C||ip scp|Scp commands",
     "C||ip tftp|tftp configuration commands",
     "I||bandwidth|Set bandwidth informational parameter",
-    "I||cdp|CDP interface subcommands",
     "I||delay|Specify interface throughput delay",
     "I||keepalive|Enable keepalive",
     "I||load-interval|Specify interval for load calculation for an interface",

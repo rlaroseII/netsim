@@ -178,14 +178,21 @@ static void ping(Session *s, const char *target, int count)
         ping6(s, a6, count);
         return;
     }
-    uint32_t ip;
+    uint32_t ip, srv;
+    int named = 0;
     if (ip_parse(target, &ip) < 0) {
-        outf(s, "Ping request could not find host %s. Please check the name and try again.\n", target);
-        return;
+        if (dns_resolve(d, target, &ip, &srv) != 0) {
+            outf(s, "Ping request could not find host %s. Please check the name and try again.\n", target);
+            return;
+        }
+        named = 1;
     }
     char ipb[16];
     ip_str(ip, ipb);
-    outf(s, "\nPinging %s with 32 bytes of data:\n", ipb);
+    if (named)
+        outf(s, "\nPinging %s [%s] with 32 bytes of data:\n", target, ipb);
+    else
+        outf(s, "\nPinging %s with 32 bytes of data:\n", ipb);
     int recv = 0, fail = 0;
     char own[16];
     ip_str(d->ifs[0].ip, own);
@@ -259,8 +266,8 @@ static void tracert(Session *s, const char *target)
         tracert6(s, a6);
         return;
     }
-    uint32_t ip;
-    if (ip_parse(target, &ip) < 0) {
+    uint32_t ip, srv;
+    if (ip_parse(target, &ip) < 0 && dns_resolve(d, target, &ip, &srv) != 0) {
         outf(s, "Unable to resolve target system name %s.\n", target);
         return;
     }
@@ -341,7 +348,8 @@ static void curl(Session *s, const char *url)
     if (h[l] == ':')
         port = atoi(h + l + 1);
     uint32_t ip;
-    if (ip_parse(host, &ip) < 0) {
+    uint32_t dsrv;
+    if (ip_parse(host, &ip) < 0 && dns_resolve(s->dev, host, &ip, &dsrv) != 0) {
         outf(s, "curl: (6) Could not resolve host: %s\n", host);
         return;
     }
@@ -453,11 +461,25 @@ static void netsh(Session *s, char **t, int n)
 {
     Device *d = s->dev;
     int st = -1;
-    for (int i = 0; i < n; i++)
+    for (int i = 0; i < n; i++) {
         if (!strcasecmp(t[i], "ipv6")) {
             netsh6(s, t, n);
             return;
         }
+        /* netsh interface ipv4 set dnsservers "Ethernet0" static A.B.C.D */
+        if (!strcasecmp(t[i], "dnsservers") || !strcasecmp(t[i], "dns") || !strcasecmp(t[i], "dnsserver")) {
+            uint32_t a;
+            if (ip_parse(t[n - 1], &a) < 0) {
+                out(s, "The parameter is incorrect.\n\n");
+                return;
+            }
+            free(d->pc_dns);
+            d->pc_dns = xstrdup(t[n - 1]);
+            lab_changed();
+            out(s, "\n");
+            return;
+        }
+    }
     for (int i = 0; i < n; i++) {
         if (!strcasecmp(t[i], "static"))
             st = i;
@@ -560,6 +582,18 @@ void pc_run_line(Session *s, const char *line)
         curl(s, n > 1 ? t[n - 1] : NULL);
     } else if (!strcasecmp(t[0], "telnet")) {
         tcp_open(s, n > 1 ? t[1] : NULL, n > 2 ? atoi(t[2]) : 23);
+    } else if (!strcasecmp(t[0], "nslookup")) {
+        if (n < 2)
+            out(s, "Usage: nslookup NAME\n");
+        else
+            pc_nslookup(s, t[1]);
+    } else if (!strcasecmp(t[0], "type") || !strcasecmp(t[0], "more")) {
+        if (n > 1 && !strcasecmp(t[1], "syslog.txt"))
+            pc_type_syslog(s);
+        else
+            out(s, "The system cannot find the file specified.\n");
+    } else if (!strcasecmp(t[0], "snmpget") || !strcasecmp(t[0], "snmpwalk") || !strcasecmp(t[0], "snmpset")) {
+        pc_snmp(s, t, n);
     } else if (!strcasecmp(t[0], "netsh")) {
         netsh(s, t, n);
     } else if (!strcasecmp(t[0], "hostname")) {

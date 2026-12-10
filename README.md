@@ -52,14 +52,32 @@ IOS's layouts. A command IOS has and netsim does not simulate says so.
 - **Remote access**: usernames, RSA keys, `ip ssh version`, `login local`,
   `transport input`, telnet and ssh between devices (and from PCs), show
   users, show ip ssh.
+- **IPv6**: global, EUI-64 and link-local addresses, `ipv6 unicast-routing`,
+  SLAAC on PCs, static routes (next hop, interface, link-local, floating),
+  neighbor discovery, ping and traceroute, `show ipv6 interface [brief]`,
+  `route`, `neighbors`.
+- **HSRP**: groups, priority, preempt, version 2, failover, `show standby
+  [brief]`.
+- **Services**: NTP (`ntp server`, `ntp master`, `clock timezone`,
+  associations and status), syslog (`logging host`, `trap`, `console`,
+  `buffered`, `show logging`), SNMP (communities with ACLs, location,
+  contact, traps), DNS (`ip name-server`, `ip host`, `show hosts`), LLDP,
+  CDP per interface.
+- **Layer 2 security**: DHCP snooping (trust, option 82, the binding table,
+  a rogue server's offers dropped) and dynamic ARP inspection.
+- **Troubleshooting**: duplex mismatches (late collisions, CRC errors,
+  CDP's message, lost packets), speed mismatches.
+- **Logins**: `security passwords min-length`, `login block-for`.
 - **PCs**: a Windows command prompt: `ipconfig` (and `/renew`,
-  `/release`), `ping`, `tracert`, `arp -a`, `netsh ... set address`,
-  `ssh`, `telnet`, `curl`.
+  `/release`), `ping`, `tracert`, `arp -a`, `nslookup`, `netsh` (IPv4,
+  IPv6, DNS servers), `ssh`, `telnet`, `curl`, Net-SNMP's `snmpget`,
+  `snmpwalk`, `snmpset`; a PC that serves syslog keeps `syslog.txt`.
 
 Cables can be moved while a lab runs: `netsim unplug DEV PORT` and
 `netsim plug DEV PORT DEV PORT`.
 
-Not yet: IPv6, HSRP, NTP, syslog servers, SNMP, EIGRP, RIP, BGP.
+Not simulated: EIGRP, RIP, BGP, OSPFv3, IPv6 access lists, wireless
+controllers.
 
 ## A lab file
 

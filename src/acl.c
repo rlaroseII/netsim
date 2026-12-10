@@ -1068,6 +1068,13 @@ int dev_listens(const Device *d, int proto, int port)
     /* routers and switches: DHCP, telnet and ssh on the vty lines */
     if (proto == P_UDP && port == 67)
         return d->npools && !d->dhcp_service_off;
+    if (proto == P_UDP && port == 123) {
+        int st;
+        uint32_t ref;
+        return ntp_state(d, &st, &ref, 0);
+    }
+    if (proto == P_UDP && port == 161)
+        return d->nsnmp_comm > 0;
     if (proto != P_TCP)
         return 0;
     if (port == 23)

@@ -133,6 +133,20 @@ typedef struct {
     int v6_auto;            /* ipv6 address autoconfig (SLAAC, from a router's RA) */
     uint8_t v6_ll[16];      /* ipv6 address FE80::X link-local */
     int v6_ll_set;
+    /* HSRP: standby groups */
+    struct {
+        int num;
+        uint32_t vip;
+        int prio;           /* 100 */
+        int preempt;
+        int used;
+    } hsrp[2];
+    int hsrp_ver;           /* standby version: 1 (0 means 1) or 2 */
+    /* CDP and LLDP per interface; DHCP snooping and DAI trust */
+    int cdp_off;            /* no cdp enable */
+    int snoop_trust, dai_trust;
+    int snoop_rate;         /* ip dhcp snooping limit rate N (0: none) */
+    time_t duplex_since;    /* when a duplex mismatch began (0: none) */
 } Iface;
 
 enum { NAT_INSIDE = 1, NAT_OUTSIDE = 2 };
@@ -363,6 +377,63 @@ struct Device {
     int nnd;
     uint8_t pc_gw6[16];
     int pc_gw6_set;
+    /* logging: levels (0-7; -1 off), the buffer, syslog hosts */
+    int log_console, log_buffered, log_trap, log_buf_size;
+    char *log_buf[64];
+    int nlog_buf, log_count, log_trap_count;
+    uint32_t log_host[4];
+    int nlog_host, log_host_count[4];
+    /* a PC that serves syslog: what it was sent */
+    char **syslog_rx;
+    int nsyslog_rx;
+    /* NTP and the clock */
+    int ntp_master;         /* the stratum (0: not a master) */
+    uint32_t ntp_server[4];
+    int nntp_server;
+    char tz_name[8];
+    int tz_hours, tz_mins;
+    /* SNMP */
+    struct {
+        char name[32];
+        int rw;
+        char acl[32];
+    } snmp_comm[4];
+    int nsnmp_comm;
+    char *snmp_location, *snmp_contact;
+    uint32_t snmp_host[4];
+    char snmp_host_comm[4][32];
+    int nsnmp_host;
+    int snmp_traps;
+    /* DNS: name servers and the host table */
+    uint32_t name_server[6];
+    int nname_server;
+    struct {
+        char name[64];
+        uint32_t ip;
+    } hosts[16];
+    int nhosts;
+    /* LLDP */
+    int lldp;
+    /* DHCP snooping and dynamic ARP inspection (switches) */
+    int snoop;
+    int snoop_vlans[16], nsnoop_vlans;
+    int snoop_opt82_off;    /* no ip dhcp snooping information option */
+    int dai_vlans[16], ndai_vlans;
+    struct {
+        uint8_t mac[6];
+        uint32_t ip;
+        int vlan, ifidx;
+        time_t when;
+    } sbind[32];
+    int nsbind;
+    long dai_fwd, dai_drop;
+    /* passwords and logins */
+    int pw_min_len;
+    int block_for, block_attempts, block_within;
+    time_t fails[16];
+    int nfails;
+    long fails_total;
+    time_t quiet_until;
     /* what was typed, for show history: kept per session */
     time_t booted;
 };
@@ -433,6 +504,11 @@ int net_rib(const Device *d, Route *out, int max);          /* the routing table
 int static_default(const Device *d);        /* a usable static default route */
 /* the L3 interfaces a broadcast from interface i of d reaches (other devices) */
 int segment_peers(Device *d, int i, int *pdev, int *pif, int max);
+/* the switches between two interfaces on one segment: each one's port toward d, toward the other end */
+int l2_hops(Device *d, int i, int rdev, int rif, int *sw, int *cport, int *sport, int *vlan, int max);
+int snoop_on(const Device *sw, int vlan);
+int eff_duplex_full(const Device *d, int i);
+int duplex_mismatch(const Device *d, int i);
 
 /* ipv6.c */
 int ip6_parse(const char *s, uint8_t a[16]);                 /* 0 ok */
@@ -447,6 +523,22 @@ int v6_rib(const Device *d, Route6 *out, char *code, int max);
 int v6_slaac(const Device *d, int i, uint8_t addr[16], uint8_t gw[16]);  /* 1: an RA gave one */
 void net_ping6(Device *src, const uint8_t dst[16], PingResult *r);
 void net_trace6(Device *src, const uint8_t dst[16], PingResult *r, uint8_t hops[][16]);
+
+/* services.c: logging, NTP, SNMP, DNS, LLDP, logins */
+void log_deliver(Device *d, const char *stamped, const char *msg);   /* console filter, buffer, syslog */
+int log_console_ok(const Device *d, const char *msg);
+int ntp_state(const Device *d, int *stratum, uint32_t *ref, int depth);  /* 1 synchronized */
+int dns_resolve(Device *d, const char *name, uint32_t *ip, uint32_t *server);  /* 0 ok, -1 no server, -2 no name */
+int lldp_neighbor(const Device *d, int i, const Device **nd, int *nif);
+int login_blocked(Device *d);
+void login_failed(Device *d, const char *user, uint32_t from, int port);
+
+/* hsrp.c */
+int hsrp_owner(const Device *d, int i, uint32_t ip, uint8_t mac[6]);   /* 1: d's interface i answers for ip */
+void hsrp_snapshot(void);
+void hsrp_forget(void);
+extern int net_quiet;
+void hsrp_report(void);
 
 /* acl.c */
 int acl_check(Device *d, int ifidx, int out, const Packet *p);   /* an interface's list: 1 let through */

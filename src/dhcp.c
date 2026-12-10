@@ -131,10 +131,50 @@ int dhcp_request(Device *d, int i, uint32_t *ip, uint32_t *mask, uint32_t *gw, u
         }
         if (!srv)
             continue;
+        /* DHCP snooping on the way: option 82 the router refuses, offers from untrusted ports */
+        int sw[16], cp[16], sp[16], vl[16];
+        int nh = l2_hops(d, i, pd[k], j, sw, cp, sp, vl, 16), blocked = 0;
+        for (int h = 0; h < nh && !blocked; h++) {
+            Device *x = &LAB.devs[sw[h]];
+            if (!snoop_on(x, vl[h]))
+                continue;
+            if (!x->snoop_opt82_off)
+                blocked = 1;    /* a relay or server sees option 82 with giaddr 0: dropped */
+        }
+        for (int h = nh - 1; h >= 0 && !blocked; h--) {
+            Device *x = &LAB.devs[sw[h]];
+            if (!snoop_on(x, vl[h]) || sp[h] < 0 || x->ifs[sp[h]].snoop_trust)
+                continue;
+            const uint8_t *m = r->ifs[j].kind == IF_SUB ? r->ifs[r->ifs[j].parent].mac : r->ifs[j].mac;
+            dev_log_later(x, 200, "%%DHCP_SNOOPING-5-DHCP_SNOOPING_UNTRUSTED_PORT: DHCP_SNOOPING drop message on "
+                          "untrusted port, message type: DHCPOFFER, MAC sa: %02x%02x.%02x%02x.%02x%02x",
+                          m[0], m[1], m[2], m[3], m[4], m[5]);
+            blocked = 1;
+        }
+        if (blocked)
+            continue;
         DhcpPool *p = pool_for(srv, giaddr);
         uint32_t a = allocate(srv, p, d->ifs[i].mac, srv_if);
         if (!a)
             continue;
+        for (int h = 0; h < nh; h++) {
+            Device *x = &LAB.devs[sw[h]];
+            if (!snoop_on(x, vl[h]))
+                continue;
+            int at = -1;
+            for (int q = 0; q < x->nsbind; q++)
+                if (!memcmp(x->sbind[q].mac, d->ifs[i].mac, 6) && x->sbind[q].vlan == vl[h])
+                    at = q;
+            if (at < 0 && x->nsbind < 32)
+                at = x->nsbind++;
+            if (at >= 0) {
+                memcpy(x->sbind[at].mac, d->ifs[i].mac, 6);
+                x->sbind[at].ip = a;
+                x->sbind[at].vlan = vl[h];
+                x->sbind[at].ifidx = cp[h];
+                x->sbind[at].when = time(NULL);
+            }
+        }
         *ip = a;
         *mask = p->mask;
         *gw = p->ngw ? p->gw[0] : 0;

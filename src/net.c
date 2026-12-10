@@ -35,7 +35,12 @@ int if_link_up(const Device *d, int i)
         if (f->peer_dev < 0)
             return 0;
         const Device *p = &LAB.devs[f->peer_dev];
-        return !p->ifs[f->peer_if].shutdown;
+        const Iface *q = &p->ifs[f->peer_if];
+        /* two fixed, different speeds: no link (one side on auto senses the other's) */
+        if (f->speed[0] && q->speed[0] && strcmp(f->speed, "auto") && strcmp(q->speed, "auto") &&
+            strcmp(f->speed, q->speed))
+            return 0;
+        return !q->shutdown && !q->errdis[0];
     }
     case IF_SUB:
         return if_link_up(d, f->parent);
@@ -44,6 +49,28 @@ int if_link_up(const Device *d, int i)
     default:
         return 1;
     }
+}
+
+/* the duplex a port runs at: as set, or negotiated (a fixed peer leaves auto at half) */
+int eff_duplex_full(const Device *d, int i)
+{
+    const Iface *f = &d->ifs[i];
+    if (f->duplex[0] && strcmp(f->duplex, "auto"))
+        return !strcmp(f->duplex, "full");
+    if (f->kind != IF_PHYS || f->peer_dev < 0)
+        return 1;
+    const Iface *q = &LAB.devs[f->peer_dev].ifs[f->peer_if];
+    if (q->duplex[0] && strcmp(q->duplex, "auto"))
+        return 0;
+    return 1;
+}
+
+int duplex_mismatch(const Device *d, int i)
+{
+    const Iface *f = &d->ifs[i];
+    if (f->kind != IF_PHYS || f->peer_dev < 0 || !if_link_up(d, i))
+        return 0;
+    return eff_duplex_full(d, i) != eff_duplex_full(&LAB.devs[f->peer_dev], f->peer_if);
 }
 
 int if_up(const Device *d, int i)
@@ -492,6 +519,8 @@ int route_lookup(Device *d, uint32_t dst, int *ifidx, uint32_t *nexthop, int *co
 /* --- ARP -------------------------------------------------------------------------------------------- */
 
 static Buf path;
+static int g_lossy;
+static unsigned g_loss_ctr;
 static int g_routers;        /* routers a packet went through */
 static int g_src_fail;
 
@@ -515,6 +544,92 @@ static void path_through(Flood *f, int k)
     }
 }
 
+/* --- DHCP snooping and dynamic ARP inspection ------------------------------------------------------ */
+
+static int in_list(const int *l, int n, int v)
+{
+    for (int k = 0; k < n; k++)
+        if (l[k] == v)
+            return 1;
+    return 0;
+}
+
+int snoop_on(const Device *sw, int vlan)
+{
+    return sw->type == DEV_SWITCH && sw->snoop && in_list(sw->snoop_vlans, sw->nsnoop_vlans, vlan);
+}
+
+static int bound(const Device *sw, const uint8_t *mac, uint32_t ip, int vlan)
+{
+    for (int k = 0; k < sw->nsbind; k++)
+        if (!memcmp(sw->sbind[k].mac, mac, 6) && sw->sbind[k].ip == ip && sw->sbind[k].vlan == vlan)
+            return 1;
+    return 0;
+}
+
+/* an ARP coming in on port of sw: 1 let through */
+static int dai_ok(Device *sw, int port, int vlan, const uint8_t *mac, uint32_t ip, const uint8_t *tmac,
+                  uint32_t tip, int req)
+{
+    if (sw->type != DEV_SWITCH || !in_list(sw->dai_vlans, sw->ndai_vlans, vlan) || sw->ifs[port].dai_trust)
+        return 1;
+    if (bound(sw, mac, ip, vlan)) {
+        sw->dai_fwd++;
+        return 1;
+    }
+    sw->dai_drop++;
+    char ms[16], ts[16], a[16], b[16], tb[64];
+    snprintf(ms, sizeof ms, "%02x%02x.%02x%02x.%02x%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    if (tmac)
+        snprintf(ts, sizeof ts, "%02x%02x.%02x%02x.%02x%02x", tmac[0], tmac[1], tmac[2], tmac[3], tmac[4], tmac[5]);
+    else
+        snprintf(ts, sizeof ts, "0000.0000.0000");
+    ip_str(ip, a);
+    ip_str(tip, b);
+    time_t now = time(NULL);
+    struct tm tm;
+    gmtime_r(&now, &tm);
+    strftime(tb, sizeof tb, "%H:%M:%S UTC %a %b %e %Y", &tm);
+    dev_log_later(sw, 200, "%%SW_DAI-4-DHCP_SNOOPING_DENY: 1 Invalid ARPs (%s) on %s, vlan %d.([%s/%s/%s/%s/%s])",
+                  req ? "Req" : "Res", sw->ifs[port].shortname, vlan, ms, a, ts, b, tb);
+    return 0;
+}
+
+/*
+ * The switches between interface i of d and (rdev, rif): for each, the
+ * port toward d, the port toward the other end, and the VLAN. Returns how
+ * many, or -1 if they are not on one segment.
+ */
+int l2_hops(Device *d, int i, int rdev, int rif, int *sw, int *cport, int *sport, int *vlan, int max)
+{
+    Flood f;
+    flood(d, i, &f);
+    int hit = -1;
+    for (int k = 0; k < f.nn && hit < 0; k++)
+        if (f.n[k].endpoint == rif && f.n[k].dev == rdev)
+            hit = k;
+    if (hit < 0) {
+        free(f.n);
+        return -1;
+    }
+    int n = 0;
+    int out_port = -1;
+    for (int x = hit; x > 0; x = f.n[x].parent) {
+        Node *nd = &f.n[x];
+        if (nd->endpoint == -2)
+            out_port = nd->port;
+        else if (nd->endpoint == -1 && nd->port >= 0 && n < max) {
+            sw[n] = nd->dev;
+            cport[n] = nd->port;
+            sport[n] = out_port;
+            vlan[n] = nd->vlan;
+            n++;
+        }
+    }
+    free(f.n);
+    return n;
+}
+
 /*
  * Who answers an ARP for target, sent from interface i of d: the device and
  * interface. Learns along the way. Returns 0, or -1 if nobody answers.
@@ -523,7 +638,8 @@ static int arp_resolve(Device *d, int i, uint32_t target, int *rdev, int *rif, i
 {
     Flood f;
     flood(d, i, &f);
-    int hit = -1;
+    int hit = -1, virt = 0;
+    uint8_t vmac[6];
     *answered_by_proxy = 0;
     for (int k = 0; k < f.nn; k++) {
         Node *n = &f.n[k];
@@ -533,6 +649,11 @@ static int arp_resolve(Device *d, int i, uint32_t target, int *rdev, int *rif, i
         Iface *x = &e->ifs[n->endpoint];
         if (x->ip_set && x->ip == target && if_up(e, n->endpoint) && e != d) {
             hit = k;
+            break;
+        }
+        if (e != d && (x->hsrp[0].used || x->hsrp[1].used) && hsrp_owner(e, n->endpoint, target, vmac)) {
+            hit = k;
+            virt = 1;
             break;
         }
     }
@@ -562,6 +683,23 @@ static int arp_resolve(Device *d, int i, uint32_t target, int *rdev, int *rif, i
     }
     Node *h = &f.n[hit];
     Device *e = &LAB.devs[h->dev];
+    /* dynamic ARP inspection: the request where it comes into each switch, the reply too */
+    {
+        const uint8_t *rmac = virt ? vmac : e->ifs[h->endpoint].mac;
+        const uint8_t *qmac = d->ifs[i].kind == IF_SUB ? d->ifs[d->ifs[i].parent].mac : d->ifs[i].mac;
+        uint32_t qip = d->ifs[i].ip;
+        for (int x = hit; x > 0; x = f.n[x].parent) {
+            Node *n = &f.n[x];
+            Device *sw = &LAB.devs[n->dev];
+            if (sw->type != DEV_SWITCH || !sw->ndai_vlans)
+                continue;
+            if ((n->endpoint == -1 && n->port >= 0 && !dai_ok(sw, n->port, n->vlan, qmac, qip, NULL, target, 1)) ||
+                (n->endpoint == -2 && !dai_ok(sw, n->port, n->vlan, rmac, target, qmac, qip, 0))) {
+                free(f.n);
+                return -1;
+            }
+        }
+    }
     /* the broadcast taught every switch where d is */
     const uint8_t *smac = d->ifs[i].mac;
     for (int k = 0; k < f.nn; k++) {
@@ -570,7 +708,7 @@ static int arp_resolve(Device *d, int i, uint32_t target, int *rdev, int *rif, i
             mac_learn(&LAB.devs[n->dev], smac, n->vlan, n->port);
     }
     /* the reply, the switches on the way back (port security sees it come in) */
-    const uint8_t *emac = e->ifs[h->endpoint].mac;
+    const uint8_t *emac = virt ? vmac : e->ifs[h->endpoint].mac;
     for (int x = hit; x > 0; x = f.n[x].parent) {
         Node *n = &f.n[x];
         if (n->endpoint == -2 && !psec_allow(&LAB.devs[n->dev], n->port, emac, n->vlan)) {
@@ -586,6 +724,11 @@ static int arp_resolve(Device *d, int i, uint32_t target, int *rdev, int *rif, i
     path_through(&f, hit);
     *rdev = h->dev;
     *rif = h->endpoint;
+    /* a duplex mismatch on the way loses frames (late collisions, CRC errors) */
+    g_lossy = duplex_mismatch(d, d->ifs[i].kind == IF_SUB ? d->ifs[i].parent : i);
+    for (int x = hit; x > 0 && !g_lossy; x = f.n[x].parent)
+        if (f.n[x].endpoint == -2)
+            g_lossy = duplex_mismatch(&LAB.devs[f.n[x].dev], f.n[x].port);
     /* both ends remember */
     arp_learn(d, target, emac, i);
     if (d->ifs[i].ip_set)
@@ -608,6 +751,8 @@ static int owns(const Device *d, uint32_t ip)
     for (int i = 0; i < d->nif; i++) {
         const Iface *f = &d->ifs[i];
         if (f->exists && f->ip_set && f->ip == ip && if_up(d, i))
+            return 1;
+        if (f->exists && f->hsrp[0].used | f->hsrp[1].used && hsrp_owner(d, i, ip, NULL))
             return 1;
     }
     return 0;
@@ -681,6 +826,8 @@ static int forward(Device *d, int in_if, Packet *p, int ttl, int *arp_miss, Devi
             g_src_fail = 1;
         return FW_DROPPED;
     }
+    if (g_lossy && ++g_loss_ctr % 4 == 0)
+        return FW_DROPPED;
     if (first) {
         /* IOS drops the packet that had to wait for ARP */
         if (arp_miss)
@@ -1107,10 +1254,10 @@ void net_trace6(Device *src, const uint8_t dst[16], PingResult *r, uint8_t hops[
 int cdp_neighbor(const Device *d, int i, const Device **nd, int *nif)
 {
     const Iface *f = &d->ifs[i];
-    if (!d->cdp || f->kind != IF_PHYS || !if_up(d, i) || f->peer_dev < 0)
+    if (!d->cdp || f->cdp_off || f->kind != IF_PHYS || !if_up(d, i) || f->peer_dev < 0)
         return 0;
     const Device *p = &LAB.devs[f->peer_dev];
-    if (p->type == DEV_PC || !p->cdp)
+    if (p->type == DEV_PC || !p->cdp || p->ifs[f->peer_if].cdp_off)
         return 0;
     *nd = p;
     *nif = f->peer_if;
@@ -1119,7 +1266,7 @@ int cdp_neighbor(const Device *d, int i, const Device **nd, int *nif)
 
 /* --- what changed: the log messages IOS prints --------------------------------------------------------- */
 
-enum { S_EXISTS = 1, S_LINK = 2, S_PROTO = 4, S_SHUT = 8, S_NATIVE_MM = 16 };
+enum { S_EXISTS = 1, S_LINK = 2, S_PROTO = 4, S_SHUT = 8, S_NATIVE_MM = 16, S_DUPLEX_MM = 32 };
 
 static unsigned char state_of(const Device *d, int i)
 {
@@ -1134,6 +1281,8 @@ static unsigned char state_of(const Device *d, int i)
         st |= S_PROTO;
     if (f->shutdown)
         st |= S_SHUT;
+    if (duplex_mismatch(d, i))
+        st |= S_DUPLEX_MM;
     if (d->type == DEV_SWITCH && f->kind == IF_PHYS && f->peer_dev >= 0 && (st & S_PROTO) &&
         sw_oper_mode(d, i) == SW_TRUNK) {
         const Device *p = &LAB.devs[f->peer_dev];
@@ -1188,6 +1337,20 @@ void if_report(const unsigned char *before)
                 dev_log_later(d, (b & S_SHUT) ? 1300 : 1800,
                               "%%LINEPROTO-5-UPDOWN: Line protocol on Interface %s, changed state to %s", n,
                               (b & S_PROTO) ? "up" : "down");
+            if ((b & S_DUPLEX_MM) && !(a & S_DUPLEX_MM))
+                f->duplex_since = time(NULL);
+            else if (!(b & S_DUPLEX_MM))
+                f->duplex_since = 0;
+            if ((b & S_DUPLEX_MM) && !(a & S_DUPLEX_MM) && d->cdp && !f->cdp_off) {
+                Device *p = &LAB.devs[f->peer_dev];
+                Iface *q = &p->ifs[f->peer_if];
+                if (p->type != DEV_PC && p->cdp && !q->cdp_off) {
+                    int full = eff_duplex_full(d, i);
+                    dev_log_later(d, 3000,
+                                  "%%CDP-4-DUPLEX_MISMATCH: duplex mismatch discovered on %s (not %s duplex), with %s %s (%s duplex).",
+                                  n, full ? "half" : "full", p->hostname, q->name, full ? "half" : "full");
+                }
+            }
             if ((b & S_NATIVE_MM) && !(a & S_NATIVE_MM)) {
                 Device *p = &LAB.devs[f->peer_dev];
                 Iface *q = &p->ifs[f->peer_if];

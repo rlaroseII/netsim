@@ -141,6 +141,10 @@ void dev_reset_config(Device *d)
         f->psec_max = 1;
         f->psec_viol = PSEC_SHUTDOWN;
         f->nv6 = f->v6_enable = f->v6_auto = f->v6_ll_set = 0;
+        memset(f->hsrp, 0, sizeof f->hsrp);
+        f->hsrp_ver = 0;
+        f->cdp_off = f->snoop_trust = f->dai_trust = f->snoop_rate = 0;
+        f->duplex_since = 0;
         if (f->kind == IF_PO)
             f->exists = 0;
         if (f->kind == IF_SUB || f->kind == IF_LOOP || (f->kind == IF_SVI && strcmp(f->name, "Vlan1")))
@@ -152,6 +156,27 @@ void dev_reset_config(Device *d)
     d->nroutes = 0;
     d->v6_routing = 0;
     d->nr6 = 0;
+    d->log_console = d->log_buffered = 7;
+    d->log_trap = 6;
+    d->log_buf_size = 4096;
+    for (int k = 0; k < d->nlog_buf; k++)
+        free(d->log_buf[k]);
+    d->nlog_buf = d->log_count = d->log_trap_count = 0;
+    d->nlog_host = 0;
+    d->ntp_master = d->nntp_server = 0;
+    d->tz_name[0] = '\0';
+    d->tz_hours = d->tz_mins = 0;
+    d->nsnmp_comm = d->nsnmp_host = d->snmp_traps = 0;
+    free(d->snmp_location);
+    free(d->snmp_contact);
+    d->snmp_location = d->snmp_contact = NULL;
+    d->nname_server = d->nhosts = 0;
+    d->lldp = 0;
+    d->snoop = d->nsnoop_vlans = d->snoop_opt82_off = d->ndai_vlans = d->nsbind = 0;
+    d->dai_fwd = d->dai_drop = 0;
+    d->pw_min_len = d->block_for = d->block_attempts = d->block_within = 0;
+    d->nfails = 0;
+    d->quiet_until = 0;
     free(d->nd);
     d->nd = NULL;
     d->nnd = 0;
@@ -464,6 +489,15 @@ int lab_load(const char *path, char *err, size_t errlen)
                     k++;
                 } else if (!strcmp(tok[k], "dhcp") && type == DEV_PC) {
                     d->dhcp = 1;
+                } else if (!strcmp(tok[k], "dns") && k + 1 < nt && type == DEV_PC) {
+                    uint32_t a;
+                    if (ip_parse(tok[k + 1], &a) < 0) {
+                        rc = fail(err, errlen, ln, "not an address", tok[k + 1]);
+                        break;
+                    }
+                    free(d->pc_dns);
+                    d->pc_dns = xstrdup(tok[k + 1]);
+                    k++;
                 } else if (!strcmp(tok[k], "ip6") && k + 1 < nt && type == DEV_PC) {
                     Iface *f = &d->ifs[0];
                     if (f->nv6 >= 4 || ip6_prefix_parse(tok[k + 1], f->v6[f->nv6].a, &f->v6[f->nv6].plen) < 0) {
@@ -542,6 +576,7 @@ int lab_load(const char *path, char *err, size_t errlen)
         LAB.devs[i].config_changed = 0;
     if (rc == 0) {
         ospf_forget();      /* every router starts together: a fresh election */
+        hsrp_forget();
         stp_guards();
         dhcp_lab_start();
     }
@@ -606,6 +641,7 @@ void lab_save_state(void)
                 buf_printf(&b, " gw6 %s", a);
             }
             buf_adds(&b, "\n");
+            buf_printf(&b, "pcdns %s %s\n", d->name, d->pc_dns ? d->pc_dns : "-");
             continue;
         }
         char *run = config_text(d);
@@ -684,6 +720,15 @@ int lab_restore_state(void)
             char a[64], ia[32], bb[64], ib[32], e[100];
             if (!strcmp(tag, "cable") && sscanf(p, "cable %63s %31s %63s %31s", a, ia, bb, ib) == 4)
                 lab_cable(a, ia, bb, ib, e, sizeof e);
+            p = nl + 1;
+            continue;
+        }
+        if (!strcmp(tag, "pcdns")) {
+            char a[32];
+            if (d && sscanf(p, "pcdns %*s %31s", a) == 1) {
+                free(d->pc_dns);
+                d->pc_dns = strcmp(a, "-") ? xstrdup(a) : NULL;
+            }
             p = nl + 1;
             continue;
         }

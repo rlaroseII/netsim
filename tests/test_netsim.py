@@ -1364,6 +1364,256 @@ class Ipv6(unittest.TestCase):
         self.assertIn('2001:db8:1::10', ex('PC1', 'ipconfig'))
 
 
+SVC_LAB = """lab services
+device R1 router at 4 0
+device R2 router at 28 0
+device R3 router at 16 -8
+device SW1 switch at 16 8
+device PC1 pc at 8 16 ip 192.168.1.10/24 gw 192.168.1.1 dns 10.3.3.100
+device SRV1 pc at 36 -8 ip 10.3.3.100/24 gw 10.3.3.1 serve syslog,ntp,dns,http
+link R1 Gi0/0 R3 Gi0/0
+link R2 Gi0/0 R3 Gi0/1
+link R3 Gi0/2 SRV1 eth0
+link R1 Gi0/1 SW1 Gi0/1
+link R2 Gi0/1 SW1 Gi0/2
+link SW1 Fa0/1 PC1 eth0
+config R1
+hostname R1
+interface GigabitEthernet0/0
+ ip address 10.0.13.1 255.255.255.252
+ no shutdown
+interface GigabitEthernet0/1
+ ip address 192.168.1.2 255.255.255.0
+ no shutdown
+ip route 0.0.0.0 0.0.0.0 10.0.13.2
+end
+config R2
+hostname R2
+interface GigabitEthernet0/0
+ ip address 10.0.23.1 255.255.255.252
+ no shutdown
+interface GigabitEthernet0/1
+ ip address 192.168.1.3 255.255.255.0
+ no shutdown
+ip route 0.0.0.0 0.0.0.0 10.0.23.2
+end
+config R3
+hostname R3
+interface GigabitEthernet0/0
+ ip address 10.0.13.2 255.255.255.252
+ no shutdown
+interface GigabitEthernet0/1
+ ip address 10.0.23.2 255.255.255.252
+ no shutdown
+interface GigabitEthernet0/2
+ ip address 10.3.3.1 255.255.255.0
+ no shutdown
+ip route 192.168.1.0 255.255.255.0 10.0.13.1
+ip route 192.168.1.0 255.255.255.0 10.0.23.1 5
+end
+config SW1
+hostname SW1
+end
+"""
+SNOOP_LAB = """lab snooping
+device R1 router at 4 0
+device ROGUE router at 30 0
+device SW1 switch at 16 8
+device PC1 pc at 4 16 dhcp
+device PC2 pc at 28 16 dhcp
+link R1 Gi0/1 SW1 Gi0/1
+link ROGUE Gi0/1 SW1 Fa0/5
+link SW1 Fa0/1 PC1 eth0
+link SW1 Fa0/2 PC2 eth0
+config R1
+hostname R1
+ip dhcp excluded-address 192.168.1.1 192.168.1.10
+ip dhcp pool LAN
+ network 192.168.1.0 255.255.255.0
+ default-router 192.168.1.1
+interface GigabitEthernet0/1
+ ip address 192.168.1.1 255.255.255.0
+ no shutdown
+end
+config ROGUE
+hostname ROGUE
+ip dhcp pool EVIL
+ network 172.16.66.0 255.255.255.0
+ default-router 172.16.66.1
+interface GigabitEthernet0/1
+ ip address 172.16.66.1 255.255.255.0
+ no shutdown
+end
+config SW1
+hostname SW1
+interface range FastEthernet0/1 - 2
+ switchport mode access
+end
+"""
+HSRP = ('conf t', 'int g0/1', 'standby 1 ip 192.168.1.1')
+
+
+class Hsrp(unittest.TestCase):
+
+    def setUp(self):
+        lab(SVC_LAB)
+        ex('R1', *HSRP, 'standby 1 priority 110', 'standby 1 preempt')
+        ex('R2', *HSRP)
+
+    def test_active_standby(self):
+        out = ex('R1', 'show standby brief')
+        self.assertIn('Interface   Grp  Pri P State   Active          Standby         Virtual IP\n', out)
+        self.assertIn('Gi0/1       1    110 P Active  local           192.168.1.3     192.168.1.1\n', out)
+        self.assertIn('Gi0/1       1    100   Standby 192.168.1.2     local           192.168.1.1\n', ex('R2', 'show standby brief'))
+        self.assertIn('Active virtual MAC address is 0000.0c07.ac01 (MAC In Use)', ex('R1', 'show standby'))
+        self.assertIn('bytes=32', ex('PC1', 'ping 10.3.3.100'))
+        self.assertIn(' standby 1 ip 192.168.1.1\n standby 1 priority 110\n standby 1 preempt\n',
+                      ex('R1', 'show running-config'))
+
+    def test_failover_and_preempt(self):
+        ex('R1', 'conf t', 'int g0/1', 'shutdown')
+        self.assertIn('Active  local', ex('R2', 'show standby brief'))
+        self.assertIn('  1    <1 ms    <1 ms    <1 ms   192.168.1.3 ', ex('PC1', 'tracert 10.3.3.100'))
+        ex('R1', 'conf t', 'int g0/1', 'no shutdown')
+        self.assertIn('Active  local', ex('R1', 'show standby brief'))
+
+    def test_no_preempt_keeps_the_active(self):
+        ex('R1', 'conf t', 'int g0/1', 'no standby 1 preempt', 'shutdown')
+        ex('R1', 'conf t', 'int g0/1', 'no shutdown')
+        self.assertIn('Active  local', ex('R2', 'show standby brief'))
+        self.assertIn('110   Standby', ex('R1', 'show standby brief'))
+
+    def test_vip_on_the_subnet(self):
+        out = ex('R1', 'conf t', 'int g0/1', 'standby 2 ip 10.9.9.9')
+        self.assertIn('% Address 10.9.9.9 in group 2 is not on the subnet of GigabitEthernet0/1', out)
+
+
+class Services(unittest.TestCase):
+
+    def setUp(self):
+        lab(SVC_LAB)
+
+    def test_ntp(self):
+        self.assertTrue(ex('R3', 'show clock').startswith('*'))
+        ex('R3', 'conf t', 'ntp server 10.3.3.100', 'clock timezone EST -5')
+        self.assertIn('Clock is synchronized, stratum 2, reference is 10.3.3.100', ex('R3', 'show ntp status'))
+        self.assertRegex(ex('R3', 'show clock'), r'^\d\d:\d\d:\d\d\.\d{3} EST ')
+        ex('R1', 'conf t', 'ntp server 10.0.13.2')
+        self.assertRegex(ex('R1', 'show ntp associations'), r'\*~10\.0\.13\.2 +10\.3\.3\.100 +2 ')
+        self.assertIn('Clock is unsynchronized, stratum 16', ex('R2', 'show ntp status'))
+        ex('R2', 'conf t', 'ntp master 4')
+        self.assertIn('stratum 4, reference is 127.127.1.1', ex('R2', 'show ntp status'))
+        self.assertIn('ntp master 4\n', ex('R2', 'show running-config'))
+
+    def test_syslog(self):
+        ex('R1', 'conf t', 'logging host 10.3.3.100', 'logging trap warnings', 'int g0/2', 'no shutdown', 'shutdown')
+        time.sleep(2.5)
+        out = ex('SRV1', 'type syslog.txt')
+        self.assertIn('10.0.13.1', out)
+        self.assertIn('%LINK-3-UPDOWN', out)
+        self.assertNotIn('%LINK-5-CHANGED', out)     # notifications: above warnings
+        out = ex('R1', 'show logging')
+        self.assertIn('Trap logging: level warnings', out)
+        self.assertIn('Logging to 10.3.3.100  (udp port 514', out)
+        self.assertIn('%LINK-5-CHANGED', out)        # the buffer keeps debugging and up
+
+    def test_snmp(self):
+        ex('R3', 'conf t', 'snmp-server community NetRO RO', 'snmp-server community NetRW RW',
+           'snmp-server location Server room', 'snmp-server contact Rick')
+        self.assertIn('SNMPv2-MIB::sysLocation.0 = STRING: Server room', ex('SRV1', 'snmpwalk -v2c -c NetRO 10.3.3.1'))
+        self.assertIn('Timeout: No Response from 10.3.3.1.', ex('SRV1', 'snmpget -v2c -c public 10.3.3.1 sysName.0'))
+        self.assertIn('Timeout', ex('SRV1', 'snmpset -v2c -c NetRO 10.3.3.1 sysContact.0 s Bob'))
+        ex('SRV1', 'snmpset -v2c -c NetRW 10.3.3.1 sysContact.0 s Bob')
+        self.assertIn('snmp-server contact Bob\n', ex('R3', 'show running-config'))
+        self.assertIn('Community name: NetRO', ex('R3', 'show snmp community'))
+
+    def test_dns(self):
+        self.assertIn('Translating "SRV1"...domain server (255.255.255.255)', ex('R3', 'ping SRV1'))
+        ex('R3', 'conf t', 'ip name-server 10.3.3.100', 'ip host FILES 10.3.3.100')
+        out = ex('R3', 'ping SRV1')
+        self.assertIn('Translating "SRV1"...domain server (10.3.3.100) [OK]', out)
+        self.assertIn('!!!!!', out)
+        self.assertNotIn('Translating', ex('R3', 'ping FILES'))
+        self.assertIn('Name servers are 10.3.3.100', ex('R3', 'show hosts'))
+        self.assertIn('Address:  10.0.13.1', ex('SRV1', 'netsh interface ipv4 set dnsservers "Ethernet0" static 10.3.3.100',
+                                                  'nslookup R1'))
+        self.assertIn("can't find nobody: Non-existent domain", ex('SRV1', 'nslookup nobody'))
+        self.assertIn('Pinging r3 [10.0.13.2] with 32 bytes of data:', ex('SRV1', 'ping r3'))
+
+    def test_lldp_and_cdp(self):
+        self.assertIn('% LLDP is not enabled', ex('R1', 'show lldp neighbors'))
+        ex('R1', 'conf t', 'lldp run')
+        ex('SW1', 'conf t', 'lldp run')
+        self.assertRegex(ex('R1', 'show lldp neighbors'), r'SW1 +Gi0/1 +120 +B +Gi0/1')
+        ex('SW1', 'conf t', 'int g0/1', 'no cdp enable')
+        self.assertNotIn('SW1', ex('R1', 'show cdp neighbors'))
+        self.assertIn(' no cdp enable\n', ex('SW1', 'show running-config'))
+
+    def test_duplex_mismatch(self):
+        ex('SW1', 'conf t', 'int g0/1', 'duplex full', 'speed 1000')
+        self.assertIn('Half-duplex', ex('R1', 'show interfaces g0/1'))
+        self.assertRegex(ex('SW1', 'show interfaces g0/1'), r' [1-9]\d* CRC')
+        self.assertRegex(ex('R1', 'show interfaces g0/1'), r' [1-9]\d* late collision')
+        time.sleep(3.5)
+        self.assertIn('%CDP-4-DUPLEX_MISMATCH: duplex mismatch discovered on GigabitEthernet0/1 (not full duplex), with SW1',
+                      ex('R1', 'show logging'))
+        ex('R1', 'conf t', 'int g0/1', 'duplex full')
+        self.assertIn(' 0 late collision', ex('R1', 'show interfaces g0/1'))
+
+    def test_speed_mismatch_downs_the_link(self):
+        ex('SW1', 'conf t', 'int fa0/1', 'speed 10')
+        ex('PC1', 'ipconfig')
+        ex('R1', 'conf t', 'int g0/1', 'speed 100')
+        ex('SW1', 'conf t', 'int g0/1', 'speed 1000')
+        self.assertIn('Gi0/1                        notconnect', ex('SW1', 'show interfaces status'))
+
+    def test_password_rules(self):
+        out = ex('R1', 'conf t', 'security passwords min-length 8', 'enable secret abc')
+        self.assertIn('% Password too short - must be at least 8 characters. Password configuration failed', out)
+        self.assertNotIn('enable secret', ex('R1', 'show running-config'))
+
+    def test_login_block(self):
+        ex('R3', 'conf t', 'username admin secret Cisco123', 'login block-for 120 attempts 2 within 60',
+           'line vty 0 4', 'login local')
+        ex('R1', 'telnet 10.0.13.2', 'admin', 'x', 'admin', 'y')
+        time.sleep(0.5)
+        self.assertIn('Router presently in Quiet-Mode.', ex('R3', 'show login'))
+        self.assertIn('% Connection refused by remote host', ex('R1', 'telnet 10.0.13.2'))
+        self.assertIn('%SEC_LOGIN-1-QUIET_MODE_ON', ex('R3', 'show logging'))
+
+
+class Snooping(unittest.TestCase):
+
+    def setUp(self):
+        lab(SNOOP_LAB)
+
+    def test_rogue_then_snooping(self):
+        self.assertIn('172.16.66.', ex('PC1', 'ipconfig'))
+        ex('SW1', 'conf t', 'ip dhcp snooping', 'ip dhcp snooping vlan 1')
+        self.assertIn('unable to contact your DHCP server', ex('PC1', 'ipconfig /renew'))
+        ex('SW1', 'conf t', 'no ip dhcp snooping information option')
+        self.assertIn('unable to contact your DHCP server', ex('PC1', 'ipconfig /renew'))
+        ex('SW1', 'conf t', 'int g0/1', 'ip dhcp snooping trust')
+        self.assertIn('IPv4 Address. . . . . . . . . . . : 192.168.1.', ex('PC1', 'ipconfig /renew'))
+        self.assertRegex(ex('SW1', 'show ip dhcp snooping binding'),
+                         r'00:50:79:\S+ +192\.168\.1\.\d+ +\d+ +dhcp-snooping +1 +FastEthernet0/1')
+        time.sleep(0.5)
+        self.assertIn('DHCP_SNOOPING drop message on untrusted port, message type: DHCPOFFER', ex('SW1', 'show logging'))
+
+    def test_dai(self):
+        ex('SW1', 'conf t', 'ip dhcp snooping', 'ip dhcp snooping vlan 1', 'no ip dhcp snooping information option',
+           'int g0/1', 'ip dhcp snooping trust')
+        ex('PC1', 'ipconfig /renew')
+        ex('SW1', 'conf t', 'ip arp inspection vlan 1')
+        self.assertNotIn('bytes=32', ex('PC1', 'ping 192.168.1.1'))
+        ex('SW1', 'conf t', 'int g0/1', 'ip arp inspection trust')
+        self.assertIn('bytes=32', ex('PC1', 'ping 192.168.1.1'))
+        ex('PC2', 'netsh interface ipv4 set address "Ethernet0" static 192.168.1.66 255.255.255.0 192.168.1.1')
+        self.assertNotIn('bytes=32', ex('PC2', 'ping 192.168.1.1'))
+        time.sleep(0.5)
+        self.assertIn('Invalid ARPs (Req) on Fa0/2, vlan 1.([0050.7964.0001/192.168.1.66/', ex('SW1', 'show logging'))
+
+
 class Diagram(unittest.TestCase):
 
     def test_draws(self):

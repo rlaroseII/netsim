@@ -64,6 +64,11 @@ int c_username(Session *s, char **v, int n, int neg)
     }
     if (i >= n)
         return 0;
+    if (n - i == 2 && pw_too_short(s, v[n - 1])) {
+        if (k == d->nusers - 1 && !d->users[k].secret && !d->users[k].password)
+            d->nusers--;
+        return 0;
+    }
     const char *kind = v[i++];
     const char *type = n - i == 2 ? v[i++] : NULL;
     const char *pw = v[n - 1];
@@ -370,6 +375,8 @@ static void connect_to(Session *s, uint32_t ip, int ssh, const char *user)
     PingResult r;
     int st = net_connect(d, ip, P_TCP, ssh ? 22 : 23, &r);
     Device *rd = owner_of(st == 0 && r.from ? r.from : ip);
+    if (st == 0 && rd && login_blocked(rd))
+        st = 1;     /* quiet mode: every login refused */
     uint32_t from = source_toward(d, ip);
     if (st == 0 && rd && rd->vty.access_class[0]) {
         Packet p = { from, ip, P_TCP, 49152, ssh ? 22 : 23, 0, 0 };
@@ -460,6 +467,12 @@ void remote_answer(Session *s, int what, const char *a)
             enter(s);
             return;
         }
+        login_failed(rd, s->user, s->pending_from, s->pending_ssh ? 22 : 23);
+        if (login_blocked(rd)) {
+            s->rdev = NULL;
+            outf(s, s->pc ? "\nConnection to host lost.\n" : "\n[Connection to %s closed by foreign host]\n", ips);
+            return;
+        }
         if (++s->pw_tries < 3) {
             if (vty_login(&rd->vty) == 2) {
                 out(s, "% Login invalid\n\n");
@@ -474,6 +487,14 @@ void remote_answer(Session *s, int what, const char *a)
         return;
     }
     case ASK_SSH_PASS:
+        if (!user_ok(rd, s->user, a)) {
+            login_failed(rd, s->user, s->pending_from, 22);
+            if (login_blocked(rd)) {
+                s->rdev = NULL;
+                outf(s, s->pc ? "Connection to %s closed by remote host.\n" : "%% Connection to %s closed by remote host\n", ips);
+                return;
+            }
+        }
         if (user_ok(rd, s->user, a)) {
             out(s, "\n");
             if (rd->banner_motd)
@@ -506,11 +527,8 @@ int c_telnet(Session *s, char **v, int n, int neg)
 {
     (void)n, (void)neg;
     uint32_t ip;
-    if (ip_parse(v[1], &ip) < 0) {
-        outf(s, "Translating \"%s\"%s\n%% Bad IP address or host name\n", v[1],
-             s->dev->domain_lookup ? "...domain server (255.255.255.255)" : "");
+    if (ip_parse(v[1], &ip) < 0 && resolve_name(s, v[1], &ip) < 0)
         return 0;
-    }
     connect_to(s, ip, 0, NULL);
     return 0;
 }
@@ -520,10 +538,8 @@ int c_ssh(Session *s, char **v, int n, int neg)
 {
     (void)neg;
     uint32_t ip;
-    if (ip_parse(v[n - 1], &ip) < 0) {
-        out(s, "% Bad IP address or host name\n");
+    if (ip_parse(v[n - 1], &ip) < 0 && resolve_name(s, v[n - 1], &ip) < 0)
         return 0;
-    }
     const char *user = NULL;
     for (int k = 1; k < n - 1; k++)
         if (!strcmp(v[k], "-l"))
