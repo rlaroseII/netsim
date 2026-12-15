@@ -154,6 +154,7 @@ static void iface_text(Buf *b, const Device *d, int i)
         buf_printf(b, " ip nat %s\n", f->nat == NAT_INSIDE ? "inside" : "outside");
     ospf_if_text(b, d, i);
     hsrp_if_text(b, d, i);
+    vrrp_if_text(b, d, i);
     if (f->shutdown)
         buf_adds(b, " shutdown\n");
     if (f->kind == IF_PHYS && d->type == DEV_ROUTER) {
@@ -161,6 +162,7 @@ static void iface_text(Buf *b, const Device *d, int i)
         buf_printf(b, " speed %s\n", f->speed[0] ? f->speed : "auto");
     }
     v6_if_text(b, d, i);
+    ospf6_if_text(b, d, i);
     if (f->cdp_off)
         buf_adds(b, " no cdp enable\n");
     buf_adds(b, "!\n");
@@ -247,6 +249,7 @@ char *config_text(Device *d)
         snmp_text(&b, d);
     } else {
         ospf_text(&b, d);
+        ospf6_text(&b, d);
         buf_adds(&b, "ip forward-protocol nd\n!\nno ip http server\nno ip http secure-server\n!\n");
         nat_config_text(&b, d);
         for (int i = 0; i < d->nroutes; i++) {
@@ -903,6 +906,74 @@ static void route_line(Session *s, Device *d, const Route *r, int sub, int show_
     }
     outf(s, "%s\n", b.s);
     buf_free(&b);
+}
+
+/* show ip route A.B.C.D: the route the router would use for that address
+ * (the longest prefix that holds it), in detail. */
+static void route_entry(Session *s, Device *d, const Route *r)
+{
+    char net[16], h[16], age[24];
+    ip_str(r->net, net);
+    route_age(r->since, age, sizeof age);
+    int len = mask_len(r->mask);
+    outf(s, "Routing entry for %s/%d%s\n", net, len,
+         len < mask_len(classful(r->net)) ? ", supernet" : "");
+    const char *dev_if = r->ifidx >= 0 ? d->ifs[r->ifidx].name : "";
+    if (r->code == 'C' || r->code == 'L') {
+        outf(s, "  Known via \"connected\", distance 0, metric 0 (connected%s)\n",
+             r->code == 'C' ? ", via interface" : "");
+        out(s, "  Routing Descriptor Blocks:\n");
+        outf(s, "  * directly connected, via %s\n", dev_if);
+        out(s, "      Route metric is 0, traffic share count is 1\n");
+        return;
+    }
+    if (r->code == 'S') {
+        outf(s, "  Known via \"static\", distance %d, metric 0%s\n", r->ad,
+             r->cand ? ", candidate default path" : "");
+        out(s, "  Routing Descriptor Blocks:\n");
+        if (r->nh) {
+            ip_str(r->nh, h);
+            outf(s, "  * %s%s%s\n", h, r->ifidx >= 0 ? ", via " : "", dev_if);
+        } else {
+            outf(s, "  * directly connected, via %s\n", dev_if);
+        }
+        out(s, "      Route metric is 0, traffic share count is 1\n");
+        return;
+    }
+    outf(s, "  Known via \"ospf %d\", distance %d, metric %d%s%s\n", d->ospf.pid, r->ad,
+         r->metric, r->e2 ? ", type extern 2, forward metric 1" : r->ia ? ", type inter area"
+         : ", type intra area", r->cand ? ", candidate default path" : "");
+    ip_str(r->nh, h);
+    outf(s, "  Last update from %s on %s, %s ago\n", h, dev_if, age);
+    out(s, "  Routing Descriptor Blocks:\n");
+    for (int k = -1; k < r->nalt; k++) {
+        uint32_t nh = k < 0 ? r->nh : r->alt_nh[k];
+        int ifi = k < 0 ? r->ifidx : r->alt_if[k];
+        ip_str(nh, h);
+        outf(s, "  %c %s, %s ago, via %s\n", k < 0 ? '*' : ' ', h, age, d->ifs[ifi].name);
+        outf(s, "      Route metric is %d, traffic share count is 1\n", r->metric);
+    }
+}
+
+int sh_ip_route_addr(Session *s, char **v, int n, int neg)
+{
+    (void)n, (void)neg;
+    Device *d = s->dev;
+    uint32_t a;
+    if (d->type != DEV_ROUTER || ip_parse(v[3], &a) != 0) {
+        out(s, "% Network not in table\n");
+        return 0;
+    }
+    Route rt[256];
+    int nr = net_rib(d, rt, 256), best = -1;
+    for (int i = 0; i < nr; i++)
+        if ((a & rt[i].mask) == rt[i].net && (best < 0 || rt[i].mask > rt[best].mask))
+            best = i;
+    if (best < 0)
+        out(s, "% Network not in table\n");
+    else
+        route_entry(s, d, &rt[best]);
+    return 0;
 }
 
 int sh_ip_route(Session *s, char **v, int n, int neg)

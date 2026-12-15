@@ -1351,7 +1351,7 @@ class Ipv6(unittest.TestCase):
         ex('R2', *V6_R2)
         self.assertIn('Reply from %s: time<1ms' % PC3_6, ex('PC2', 'ping ' + PC3_6))
         out = ex('R1', 'show ipv6 route')
-        self.assertIn('S   ::/0 [1/0]\n     via GigabitEthernet0/0, FE80::2\n', out)
+        self.assertIn('S   ::/0 [1/0]\n     via FE80::2, GigabitEthernet0/0\n', out)
         self.assertIn('L   FF00::/8 [0/0]\n     via Null0, receive\n', out)
         self.assertIn('S   2001:DB8:1::/64 [1/0]\n     via 2001:DB8:12::1\n', ex('R2', 'show ipv6 route static'))
         self.assertIn('!!!!!', ex('R1', 'ping ' + PC3_6))
@@ -1496,6 +1496,181 @@ class Hsrp(unittest.TestCase):
     def test_vip_on_the_subnet(self):
         out = ex('R1', 'conf t', 'int g0/1', 'standby 2 ip 10.9.9.9')
         self.assertIn('% Address 10.9.9.9 in group 2 is not on the subnet of GigabitEthernet0/1', out)
+
+
+class HsrpTrack(unittest.TestCase):
+    """standby N track IF: the priority drops while the interface is down."""
+
+    def setUp(self):
+        lab(SVC_LAB)
+        ex('R1', *HSRP, 'standby 1 priority 110', 'standby 1 preempt', 'standby 1 track g0/0 20')
+        ex('R2', *HSRP, 'standby 1 preempt')
+
+    def test_track_moves_the_active(self):
+        self.assertIn(' standby 1 track GigabitEthernet0/0 20\n', ex('R1', 'show running-config'))
+        self.assertIn('110 P Active', ex('R1', 'show standby brief'))
+        ex('R1', 'conf t', 'int g0/0', 'shutdown')
+        out = ex('R1', 'show standby')
+        self.assertIn('  Priority 90 (configured 110)\n    Track interface GigabitEthernet0/0 state Down decrement 20\n', out)
+        self.assertIn('State is Standby', out)
+        self.assertIn('Active  local', ex('R2', 'show standby brief'))
+        ex('R1', 'conf t', 'int g0/0', 'no shutdown')
+        self.assertIn('110 P Active', ex('R1', 'show standby brief'))
+
+    def test_default_decrement_and_removal(self):
+        ex('R1', 'conf t', 'int g0/1', 'no standby 1 track g0/0', 'standby 1 track g0/0')
+        self.assertIn(' standby 1 track GigabitEthernet0/0 10\n', ex('R1', 'show running-config'))
+        ex('R1', 'conf t', 'int g0/1', 'no standby 1 track g0/0')
+        self.assertNotIn('track', ex('R1', 'show running-config'))
+
+
+VRRP = ('conf t', 'int g0/1', 'vrrp 1 ip 192.168.1.1')
+
+
+class Vrrp(unittest.TestCase):
+
+    def setUp(self):
+        lab(SVC_LAB)
+        ex('R1', *VRRP, 'vrrp 1 priority 110')
+        ex('R2', *VRRP)
+
+    def test_master_and_backup(self):
+        out = ex('R1', 'show vrrp brief')
+        self.assertIn('Interface          Grp Pri Time  Own Pre State   Master addr     Group addr\n', out)
+        self.assertIn('Gi0/1              1   110 3570      Y   Master  192.168.1.2     192.168.1.1\n', out)
+        self.assertIn('Gi0/1              1   100 3609      Y   Backup  192.168.1.2     192.168.1.1\n',
+                      ex('R2', 'show vrrp brief'))
+        out = ex('R1', 'show vrrp')
+        self.assertIn('  Virtual MAC address is 0000.5e00.0101\n', out)
+        self.assertIn('  Master Router is 192.168.1.2 (local), priority is 110\n', out)
+        self.assertIn('bytes=32', ex('PC1', 'ping 10.3.3.100'))
+        self.assertIn('00-00-5e-00-01-01', ex('PC1', 'arp -a'))
+        self.assertIn(' vrrp 1 ip 192.168.1.1\n vrrp 1 priority 110\n', ex('R1', 'show running-config'))
+
+    def test_preempt_is_on_by_default(self):
+        ex('R1', 'conf t', 'int g0/1', 'shutdown')
+        self.assertIn('Master  192.168.1.3', ex('R2', 'show vrrp brief'))
+        self.assertIn('bytes=32', ex('PC1', 'ping 192.168.1.1'))
+        self.assertIn('  1    <1 ms    <1 ms    <1 ms   192.168.1.3 ', ex('PC1', 'tracert 10.3.3.100'))
+        ex('R1', 'conf t', 'int g0/1', 'no shutdown')
+        self.assertIn('Master  192.168.1.2', ex('R1', 'show vrrp brief'))
+
+    def test_no_preempt(self):
+        ex('R1', 'conf t', 'int g0/1', 'no vrrp 1 preempt', 'shutdown')
+        ex('R1', 'conf t', 'int g0/1', 'no shutdown')
+        self.assertIn('Backup  192.168.1.3', ex('R1', 'show vrrp brief'))
+        self.assertIn(' no vrrp 1 preempt\n', ex('R1', 'show running-config'))
+
+    def test_the_owner(self):
+        ex('R2', 'conf t', 'int g0/1', 'vrrp 1 ip 192.168.1.3')
+        ex('R1', 'conf t', 'int g0/1', 'no vrrp 1 ip', 'vrrp 1 ip 192.168.1.3', 'vrrp 1 priority 200')
+        out = ex('R2', 'show vrrp')
+        self.assertIn('  Priority is 255 (owner)\n', out)
+        self.assertIn('State is Master', out)
+
+
+class RouteLookup(unittest.TestCase):
+    """show ip route A.B.C.D: the longest prefix that holds the address."""
+
+    def setUp(self):
+        lab(OSPF_TRIANGLE)
+
+    def test_longest_match(self):
+        ex('R1', 'conf t', 'ip route 10.3.3.128 255.255.255.128 10.0.12.2', 'ip route 0.0.0.0 0.0.0.0 10.0.12.2')
+        out = ex('R1', 'show ip route 10.3.3.200')
+        self.assertIn('Routing entry for 10.3.3.128/25\n  Known via "static", distance 1, metric 0\n', out)
+        self.assertIn('  * 10.0.12.2\n', out)
+        out = ex('R1', 'show ip route 10.3.3.10')
+        self.assertIn('Routing entry for 10.3.3.0/24\n  Known via "ospf 1", distance 110, metric 2, type intra area\n', out)
+        self.assertIn('  * 10.0.13.2, ', out)
+        out = ex('R1', 'show ip route 8.8.8.8')
+        self.assertIn('Routing entry for 0.0.0.0/0, supernet\n', out)
+        self.assertIn('candidate default path', out)
+        self.assertIn('  * directly connected, via GigabitEthernet0/2\n', ex('R1', 'show ip route 10.1.1.10'))
+
+    def test_not_in_table(self):
+        self.assertIn('% Network not in table\n', ex('R1', 'show ip route 172.16.0.1'))
+
+
+class Filters(unittest.TestCase):
+    """show ... | include, exclude, begin, section."""
+
+    def setUp(self):
+        lab(OSPF_TRIANGLE)
+
+    def test_filters(self):
+        out = ex('R1', 'show running-config | include ^interface')
+        self.assertEqual(out.count('interface '), out.count('\n'), out)
+        self.assertIn('interface Loopback0\n', out)
+        out = ex('R1', 'show running-config | section router ospf')
+        self.assertTrue(out.startswith('router ospf 1\n passive-interface GigabitEthernet0/2\n'
+                                       ' network 10.0.0.0 0.255.255.255 area 0\n'), out)
+        self.assertNotIn('hostname', out)
+        out = ex('R1', 'show ip interface brief | exclude unassigned')
+        self.assertNotIn('unassigned', out)
+        self.assertIn('10.0.12.1', out)
+        self.assertTrue(ex('R1', 'show running-config | begin ^line').startswith('line con 0'))
+        self.assertIn('% Invalid regular expression', ex('R1', 'show running-config | include ('))
+        self.assertIn('hostname R1', ex('R1', 'show run | i host'))
+
+
+OSPF6 = ('conf t', 'ipv6 unicast-routing', 'ipv6 router ospf 1', 'router-id {0}.{0}.{0}.{0}', 'exit')
+
+
+class Ospfv3(unittest.TestCase):
+
+    def setUp(self):
+        lab(V6_LAB)
+        ex('R1', *V6_R1)
+        ex('R2', *V6_R2)
+        ex('R1', 'conf t', 'no ipv6 route ::/0 g0/0 fe80::2')
+        ex('R2', 'conf t', 'no ipv6 route 2001:db8:1::/64 2001:db8:12::1')
+
+    def both(self):
+        ex('R1', *[c.format(1) for c in OSPF6], 'int g0/0', 'ipv6 ospf 1 area 0', 'int g0/1', 'ipv6 ospf 1 area 0')
+        ex('R2', *[c.format(2) for c in OSPF6[:-1]], 'passive-interface g0/1', 'exit', 'int range g0/0 - 1',
+           'ipv6 ospf 1 area 0')
+
+    def test_neighbors_and_routes(self):
+        self.both()
+        out = ex('R1', 'show ipv6 ospf neighbor')
+        self.assertIn('OSPFv3 Router with ID (1.1.1.1) (Process ID 1)', out)
+        # R2 has an IPv4 address: its ID was 10.3.3.1 before router-id, as on IOS, until a clear
+        self.assertRegex(out, r'10\.3\.3\.1 +1   FULL/(DR|BDR) ')
+        ex('R2', 'clear ipv6 ospf process', 'yes')
+        self.assertRegex(ex('R1', 'show ipv6 ospf neighbor'), r'2\.2\.2\.2 +1   FULL/(DR|BDR) ')
+        out = ex('R1', 'show ipv6 route ospf')
+        self.assertIn('O   2001:DB8:3::/64 [110/2]\n     via FE80::2, GigabitEthernet0/0\n', out)
+        self.assertIn('Received = 4', ex('PC2', 'ping ' + PC3_6))
+        out = ex('R2', 'show running-config')
+        self.assertIn('ipv6 router ospf 1\n router-id 2.2.2.2\n passive-interface GigabitEthernet0/1\n', out)
+        self.assertIn(' ipv6 ospf 1 area 0\n', out)
+
+    def test_needs_routing_and_a_router_id(self):
+        out = ex('PC3', 'ipconfig')
+        r = ex('R2', 'conf t', 'no ipv6 unicast-routing', 'ipv6 router ospf 1')
+        self.assertIn('% IPv6 routing not enabled', r)
+        ex('R1', 'conf t', 'int g0/0', 'ipv6 ospf 1 area 0')
+        time.sleep(0.5)
+        self.assertIn('%OSPFv3-4-NORTRID', ex('R1', 'show logging'))
+        self.assertNotIn('Neighbor ID', ex('R1', 'show ipv6 ospf neighbor'))
+
+    def test_area_mismatch_and_cost(self):
+        self.both()
+        ex('R2', 'conf t', 'int g0/0', 'ipv6 ospf 1 area 1')
+        self.assertNotIn('2.2.2.2', ex('R1', 'show ipv6 ospf neighbor'))
+        ex('R2', 'conf t', 'int g0/0', 'ipv6 ospf 1 area 0')
+        ex('R1', 'conf t', 'int g0/0', 'ipv6 ospf cost 10')
+        self.assertIn('[110/11]', ex('R1', 'show ipv6 route ospf'))
+        self.assertIn('Gi0/0        1     0               3          10', ex('R1', 'show ipv6 ospf interface brief'))
+
+    def test_dr_is_not_preempted(self):
+        self.both()
+        before = ex('R1', 'show ipv6 ospf interface g0/0')
+        dr = 'Designated Router (ID) 2.2.2.2' if 'Designated Router (ID) 2.2.2.2' in before else 'Designated Router (ID) 1.1.1.1'
+        loser = '1' if dr.endswith('2.2.2.2') else '2'
+        ex('R' + loser, 'conf t', 'int g0/0', 'ipv6 ospf priority 200')
+        self.assertIn(dr, ex('R1', 'show ipv6 ospf interface g0/0'))
 
 
 class Services(unittest.TestCase):

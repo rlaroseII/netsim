@@ -73,6 +73,7 @@ int if_add(Device *d, const char *name, int kind, int parent)
     f->shutdown = (kind == IF_PHYS && d->type == DEV_ROUTER) || kind == IF_SVI;
     f->ospf_prio = 1;
     f->ospf_area = -1;
+    f->ospf6_area = -1;
     f->stp_prio = 128;
     f->psec_max = 1;
     set_mac(d, i);
@@ -128,6 +129,7 @@ void dev_reset_config(Device *d)
         f->ospf_prio = 1;
         f->ospf_hello = f->ospf_dead = f->ospf_dead_set = f->ospf_p2p = 0;
         f->ospf_area = -1;
+        f->ospf6_area = -1;
         f->ospf_pid = 0;
         f->acl_in[0] = f->acl_out[0] = '\0';
         f->nat = 0;

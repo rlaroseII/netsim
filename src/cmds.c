@@ -17,6 +17,17 @@ int sh_run_if(Session *, char **, int, int);
 int sh_start(Session *, char **, int, int);
 int sh_ip_int_brief(Session *, char **, int, int);
 int sh_ip_route(Session *, char **, int, int);
+int sh_ip_route_addr(Session *, char **, int, int);
+int c_vrrp(Session *, char **, int, int);
+int c_v6_router_ospf(Session *, char **, int, int);
+int c_v6_router_id(Session *, char **, int, int);
+int c_v6_passive(Session *, char **, int, int);
+int c_v6_ospf_if(Session *, char **, int, int);
+int c_clear_v6_ospf(Session *, char **, int, int);
+int sh_v6_ospf_nbr(Session *, char **, int, int);
+int sh_v6_ospf_if(Session *, char **, int, int);
+int sh_v6_ospf(Session *, char **, int, int);
+int sh_vrrp(Session *, char **, int, int);
 int sh_interfaces(Session *, char **, int, int);
 int sh_int_trunk(Session *, char **, int, int);
 int sh_int_status(Session *, char **, int, int);
@@ -1415,6 +1426,12 @@ void cli_answer(Session *s, const char *a)
         if (!strncasecmp(a, "yes", strlen(a)) && *a)
             ospf_clear(d);
         break;
+    case ASK_CLEAR_OSPF6:
+        if (!strncasecmp(a, "yes", strlen(a)) && *a) {
+            ospf6_clear(d);
+            ospf6_settle();
+        }
+        break;
     case ASK_CONFIRM_RELOAD:
         if (yes(a))
             reload_now(s);
@@ -1470,8 +1487,10 @@ void cli_answer(Session *s, const char *a)
 /* --- the table ------------------------------------------------------------------------------------------ */
 
 #define IFS (MODE(M_IF) | MODE(M_SUBIF) | MODE(M_RANGE))
-#define CFGS (CONF | IFS | MODE(M_LINE) | MODE(M_VLAN) | MODE(M_ROUTER) | MODE(M_ACL_STD) | MODE(M_ACL_EXT) | MODE(M_DHCP))
+#define IF1 (MODE(M_IF) | MODE(M_SUBIF))      /* one interface (not a range) */
+#define CFGS (CONF | IFS | MODE(M_LINE) | MODE(M_VLAN) | MODE(M_ROUTER) | MODE(M_ROUTER6) | MODE(M_ACL_STD) | MODE(M_ACL_EXT) | MODE(M_DHCP))
 #define RTRM MODE(M_ROUTER)
+#define RTR6 MODE(M_ROUTER6)
 
 const Cmd CMDS[] = {
     /* exec */
@@ -1532,6 +1551,7 @@ const Cmd CMDS[] = {
     { EXEC, 0, "show ip route", "Show running system information|IP information|IP routing table", sh_ip_route, 0 },
     { EXEC, 0, "show ip route static", "Show running system information|IP information|IP routing table|Static routes", sh_ip_route, 0 },
     { EXEC, 0, "show ip route connected", "Show running system information|IP information|IP routing table|Connected networks", sh_ip_route, 0 },
+    { EXEC, 0, "show ip route A.B.C.D", "Show running system information|IP information|IP routing table|Network to display information about or hostname", sh_ip_route_addr, 0 },
     { EXEC, 0, "show ip arp", "Show running system information|IP information|IP ARP table", sh_arp, 0 },
     { EXEC, 0, "show arp", "Show running system information|ARP table", sh_arp, 0 },
     { EXEC, 0, "show interfaces", "Show running system information|Interface status and configuration", sh_interfaces, 0 },
@@ -1564,6 +1584,24 @@ const Cmd CMDS[] = {
     { EXEC, 0, "show login", "Show running system information|Display Secure Login Configurations and State", sh_login, 0 },
     { EXEC, RTR, "show standby", "Show running system information|HSRP information", sh_standby, 0 },
     { EXEC, RTR, "show standby brief", "Show running system information|HSRP information|Brief output", sh_standby, 0 },
+    { EXEC, RTR, "show vrrp", "Show running system information|VRRP information", sh_vrrp, 0 },
+    { EXEC, RTR, "show ipv6 route ospf", "Show running system information|IPv6 information|Show IPv6 route table entries|OSPF routes", sh_v6_route, 0 },
+    { EXEC, RTR, "show ipv6 ospf", "Show running system information|IPv6 information|OSPF information", sh_v6_ospf, 0 },
+    { EXEC, RTR, "show ipv6 ospf neighbor", "Show running system information|IPv6 information|OSPF information|Neighbor list", sh_v6_ospf_nbr, 0 },
+    { EXEC, RTR, "show ipv6 ospf interface", "Show running system information|IPv6 information|OSPF information|Interface information", sh_v6_ospf_if, 0 },
+    { EXEC, RTR, "show ipv6 ospf interface brief", "Show running system information|IPv6 information|OSPF information|Interface information|Brief summary of OSPF interface", sh_v6_ospf_if, 0 },
+    { EXEC, RTR, "show ipv6 ospf interface IF", "Show running system information|IPv6 information|OSPF information|Interface information|", sh_v6_ospf_if, 0 },
+    { PRIV, RTR, "clear ipv6 ospf process", "Reset functions|IPv6 information|OSPF information|Reset OSPF process", c_clear_v6_ospf, 0 },
+    { CONF, RTR, "ipv6 router ospf <1-65535>", "IPv6 configuration subcommands|Enable an IPV6 routing process|Open Shortest Path First (OSPF)|Process ID", c_v6_router_ospf, F_NO },
+    { RTR6, 0, "router-id A.B.C.D", "router-id for this OSPF process|OSPF router-id in IP address format", c_v6_router_id, F_NO },
+    { RTR6, 0, "router-id", "", c_v6_router_id, F_ONLY_NO | F_HIDDEN },
+    { RTR6, 0, "passive-interface IF", "Suppress routing updates on an interface|", c_v6_passive, F_NO },
+    { RTR6, 0, "passive-interface default", "Suppress routing updates on an interface|Suppress routing updates on all interfaces", c_v6_passive, F_NO },
+    { RTR6, 0, "exit", "Exit from routing protocol configuration mode", c_exit, 0 },
+    { IFS, RTR, "ipv6 ospf <1-65535> area <0-4294967295>", "IPv6 interface subcommands|OSPF interface commands|Process ID|Set the OSPF area ID|OSPF area ID as a decimal value", c_v6_ospf_if, F_NO },
+    { IFS, RTR, "ipv6 ospf cost <1-65535>", "IPv6 interface subcommands|OSPF interface commands|Interface cost|Cost", c_v6_ospf_if, F_NO },
+    { IFS, RTR, "ipv6 ospf priority <0-255>", "IPv6 interface subcommands|OSPF interface commands|Router priority|Priority", c_v6_ospf_if, F_NO },
+    { EXEC, RTR, "show vrrp brief", "Show running system information|VRRP information|Brief output", sh_vrrp, 0 },
     { EXEC, SWI, "show ip dhcp snooping", "Show running system information|IP information|Show items in the DHCP database|DHCP snooping", sh_snoop, 0 },
     { EXEC, SWI, "show ip dhcp snooping binding", "Show running system information|IP information|Show items in the DHCP database|DHCP snooping|DHCP snooping binding table", sh_snoop, 0 },
     { EXEC, SWI, "show ip arp inspection", "Show running system information|IP information|ARP|Show ARP Inspection", sh_dai, 0 },
@@ -1888,6 +1926,16 @@ const Cmd CMDS[] = {
     { IFS, RTR, "standby priority <0-255>", "HSRP interface configuration commands|Priority level|Priority value", c_standby, F_NO },
     { IFS, RTR, "standby <0-4095> preempt", "HSRP interface configuration commands|group number|Overthrow lower priority Active routers", c_standby, F_NO },
     { IFS, RTR, "standby preempt", "HSRP interface configuration commands|Overthrow lower priority Active routers", c_standby, F_NO },
+    { IFS, RTR, "standby <0-4095> track IF", "HSRP interface configuration commands|group number|Priority tracking|", c_standby, F_NO },
+    { IFS, RTR, "standby <0-4095> track IF <1-255>", "HSRP interface configuration commands|group number|Priority tracking||Priority decrement", c_standby, F_NO },
+    { IFS, RTR, "standby <0-4095> track IF decrement <1-255>", "HSRP interface configuration commands|group number|Priority tracking||Priority decrement|Decrement value", c_standby, F_NO },
+    { IFS, RTR, "standby track IF", "HSRP interface configuration commands|Priority tracking|", c_standby, F_NO },
+    { IFS, RTR, "standby track IF <1-255>", "HSRP interface configuration commands|Priority tracking||Priority decrement", c_standby, F_NO },
+    { IF1, RTR, "vrrp <1-255> ip A.B.C.D", "VRRP Interface configuration commands|Group number|Enable Virtual Router Redundancy Protocol (VRRP) for IP|Virtual router IP address", c_vrrp, F_NO },
+    { IF1, RTR, "vrrp <1-255> ip", "VRRP Interface configuration commands|Group number|Enable Virtual Router Redundancy Protocol (VRRP) for IP", c_vrrp, F_ONLY_NO | F_HIDDEN },
+    { IF1, RTR, "vrrp <1-255> priority <1-254>", "VRRP Interface configuration commands|Group number|Priority of this VRRP group|Priority value", c_vrrp, F_NO },
+    { IF1, RTR, "vrrp <1-255> preempt", "VRRP Interface configuration commands|Group number|Enable preemption of lower priority Master", c_vrrp, F_NO },
+    { IF1, RTR, "vrrp <1-255> description LINE", "VRRP Interface configuration commands|Group number|Group specific description|Description", c_vrrp, F_NO },
     { IFS, RTR, "standby version <1-2>", "HSRP interface configuration commands|HSRP version|Version", c_standby, F_NO },
     { IFS, RTR, "standby <0-4095> ip", "HSRP interface configuration commands|group number|Enable HSRP IPv4 and set the virtual IP address", c_standby, F_ONLY_NO | F_HIDDEN },
     { IFS, 0, "ip address A.B.C.D A.B.C.D", "Interface Internet Protocol config commands|Set the IP address of an interface|IP address|IP subnet mask", c_ip_address, F_NO },
@@ -2049,6 +2097,7 @@ static const char *NOSIM[] = {
     "I||mac-address|Manually set interface MAC address",
     "I||mtu|Set the interface Maximum Transmission Unit (MTU)",
     "I|R|standby|HSRP interface configuration commands",
+    "I|R|vrrp|VRRP Interface configuration commands",
     "I|S|storm-control|storm configuration",
     "I|S|mdix|Set Media Dependent Interface with Crossover",
     "I|R|ip admission|Apply Network Admission Control",

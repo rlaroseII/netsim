@@ -361,6 +361,27 @@ int v6_rib(const Device *d, Route6 *out, char *code, int max)
         code[n] = 'S';
         out[n++] = *r;
     }
+    /* OSPFv3: where no static route with a better distance has the prefix */
+    Route6 o[64];
+    int no = ospf6_routes((Device *)d, o, 64);
+    for (int k = 0; k < no && n < max; k++) {
+        int skip = 0;
+        for (int q = nconn; q < n; q++)
+            if (out[q].plen == o[k].plen && !memcmp(out[q].net, o[k].net, 16)) {
+                if (out[q].ad <= o[k].ad)
+                    skip = 1;
+                else {
+                    out[q] = out[n - 1];
+                    code[q] = code[n - 1];
+                    n--;
+                    q--;
+                }
+            }
+        if (skip)
+            continue;
+        code[n] = 'O';
+        out[n++] = o[k];
+    }
     return n;
 }
 
@@ -379,7 +400,7 @@ int v6_lookup(Device *d, const uint8_t dst[16], int *ifidx, uint8_t nh[16], int 
                 b = k;
         if (b < 0)
             return -1;
-        if (code[b] != 'S' || !t[b].has_nh) {
+        if ((code[b] != 'S' && code[b] != 'O') || !t[b].has_nh) {
             *ifidx = t[b].ifidx;
             *has_nh = depth > 0;
             if (depth > 0)

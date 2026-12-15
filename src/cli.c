@@ -11,6 +11,7 @@
 #include "cli.h"
 
 #include <ctype.h>
+#include <regex.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -572,6 +573,7 @@ static const char *mode_suffix(const Session *s)
     case M_LINE: return "(config-line)#";
     case M_VLAN: return "(config-vlan)#";
     case M_ROUTER: return "(config-router)#";
+    case M_ROUTER6: return "(config-rtr)#";
     case M_ACL_STD: return "(config-std-nacl)#";
     case M_ACL_EXT: return "(config-ext-nacl)#";
     case M_DHCP: return "(dhcp-config)#";
@@ -1045,15 +1047,112 @@ static int quiet_ask(int a)
 void cli_answer(Session *s, const char *answer);    /* cmds.c */
 void cli_login_answer(Session *s, const char *answer);
 
-void cli_run_line(Session *s, const char *line)
+/* "show ... | include|exclude|begin|section REGEX": IOS's output filters.
+ * Returns the filter (0 none, 'i', 'e', 'b', 's') and splits the line. */
+static int pipe_filter(const char *line, char *cmd, size_t cn, char *re, size_t rn)
 {
-    if (s->asking) {
-        cli_answer(s, line);
-    } else if (s->pc) {
-        pc_run_line(s, line);
+    const char *bar = strchr(line, '|');
+    if (!bar)
+        return 0;
+    const char *k = bar + 1;
+    while (*k == ' ')
+        k++;
+    const char *ke = k;
+    while (*ke && *ke != ' ')
+        ke++;
+    size_t kl = (size_t)(ke - k);
+    static const char *const names[] = { "include", "exclude", "begin", "section" };
+    int f = 0;
+    for (int i = 0; i < 4 && kl; i++)
+        if (strncasecmp(k, names[i], kl) == 0 && kl <= strlen(names[i])) {
+            if (f)          /* "e" alone is exclude; nothing else is two-way */
+                return 0;
+            f = "iebs"[i];
+        }
+    if (!f)
+        return 0;
+    const char *r = *ke ? ke + 1 : ke;
+    size_t n = (size_t)(bar - line);
+    while (n && line[n - 1] == ' ')
+        n--;
+    snprintf(cmd, cn, "%.*s", (int)n, line);
+    snprintf(re, rn, "%s", r);
+    return f;
+}
+
+static void filter_cmdout(Session *s, int f, const char *re)
+{
+    regex_t rx;
+    if (regcomp(&rx, re, REG_EXTENDED | REG_NOSUB) != 0) {
+        buf_free(&s->cmdout);
+        out(s, "% Invalid regular expression\n");
+        return;
+    }
+    char *all = xstrdup(s->cmdout.s ? s->cmdout.s : "");
+    buf_free(&s->cmdout);
+    Buf b = {0};
+    int on = 0;                 /* begin: from the first match; section: in one */
+    for (char *ln = all, *nl; *ln; ln = nl) {
+        nl = strchr(ln, '\n');
+        nl = nl ? nl + 1 : ln + strlen(ln);
+        char save = *nl;
+        *nl = '\0';
+        char text[1024];
+        snprintf(text, sizeof text, "%s", ln);
+        text[strcspn(text, "\n")] = '\0';
+        int m = regexec(&rx, text, 0, NULL, 0) == 0;
+        int keep;
+        if (f == 'i')
+            keep = m;
+        else if (f == 'e')
+            keep = !m;
+        else if (f == 'b')
+            keep = on = on || m;
+        else {
+            if (text[0] != ' ')
+                on = m;
+            keep = on;
+        }
+        if (keep)
+            buf_adds(&b, ln);
+        *nl = save;
+    }
+    free(all);
+    regfree(&rx);
+    if (b.s)
+        buf_adds(&s->cmdout, b.s);
+    buf_free(&b);
+}
+
+/* One line at an IOS prompt, with an output filter if it has one. */
+void cli_exec_line(Session *s, const char *line)
+{
+    char cmd[512], re[256];
+    int f;
+    if ((f = pipe_filter(line, cmd, sizeof cmd, re, sizeof re)) != 0) {
+        const char *w = cmd;
+        while (*w == ' ')
+            w++;
+        if (strncasecmp(w, "sh", 2) != 0 && strncasecmp(w, "do sh", 5) != 0) {
+            cli_exec(s, line, 0);           /* IOS filters show output only */
+        } else {
+            buf_free(&s->cmdout);
+            cli_exec(s, cmd, 0);
+            filter_cmdout(s, f, re);
+        }
     } else {
         cli_exec(s, line, 0);
     }
+}
+
+void cli_run_line(Session *s, const char *line)
+{
+    if (s->asking)
+        cli_answer(s, line);
+    else if (s->pc)
+        pc_run_line(s, line);
+    else
+        cli_exec_line(s, line);
     flush_cmdout(s);
 }
 

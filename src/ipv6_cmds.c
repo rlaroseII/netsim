@@ -466,7 +466,8 @@ int sh_v6_route(Session *s, char **v, int n, int neg)
     Device *d = s->dev;
     char only = 0;
     if (n == 4)
-        only = !strcmp(v[3], "static") ? 'S' : !strcmp(v[3], "connected") ? 'C' : !strcmp(v[3], "local") ? 'L' : 0;
+        only = !strcmp(v[3], "static") ? 'S' : !strcmp(v[3], "connected") ? 'C' : !strcmp(v[3], "local") ? 'L'
+               : !strcmp(v[3], "ospf") ? 'O' : 0;
     Route6 t[96];
     char code[96];
     int nt = v6_rib(d, t, code, 95);
@@ -497,8 +498,9 @@ int sh_v6_route(Session *s, char **v, int n, int neg)
             continue;
         char a[48], h[48];
         ip6_str(r->net, a, 1);
-        char cd[4] = { rows[k].code, 0 };
-        outf(s, "%-4s%s/%d [%d/0]\n", cd, a, r->plen, rows[k].code == 'S' ? r->ad : 0);
+        char cd[4] = { rows[k].code, rows[k].code == 'O' && r->inter ? 'I' : 0, 0 };
+        outf(s, "%-4s%s/%d [%d/%d]\n", cd, a, r->plen, rows[k].code == 'S' || rows[k].code == 'O' ? r->ad : 0,
+             rows[k].code == 'O' ? r->metric : 0);
         if (r->ifidx == -2)
             out(s, "     via Null0, receive\n");
         else if (rows[k].code == 'C')
@@ -509,7 +511,7 @@ int sh_v6_route(Session *s, char **v, int n, int neg)
             if (r->has_nh)
                 ip6_str(r->nh, h, 1);
             if (r->ifidx >= 0 && r->has_nh)
-                outf(s, "     via %s, %s\n", d->ifs[r->ifidx].name, h);
+                outf(s, "     via %s, %s\n", h, d->ifs[r->ifidx].name);
             else if (r->ifidx >= 0)
                 outf(s, "     via %s, directly connected\n", d->ifs[r->ifidx].name);
             else

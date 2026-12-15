@@ -381,7 +381,7 @@ static void run_exec(Client *c)
         } else if (s->pc) {
             pc_run_line(s, line);
         } else {
-            cli_exec(s, line, 0);
+            cli_exec_line(s, line);
         }
         sess_out(s, s->cmdout.s ? s->cmdout.s : "");
         buf_free(&s->cmdout);

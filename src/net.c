@@ -651,7 +651,8 @@ static int arp_resolve(Device *d, int i, uint32_t target, int *rdev, int *rif, i
             hit = k;
             break;
         }
-        if (e != d && (x->hsrp[0].used || x->hsrp[1].used) && hsrp_owner(e, n->endpoint, target, vmac)) {
+        if (e != d && (((x->hsrp[0].used || x->hsrp[1].used) && hsrp_owner(e, n->endpoint, target, vmac)) ||
+                       (vrrp_used(x) && vrrp_owner(e, n->endpoint, target, vmac)))) {
             hit = k;
             virt = 1;
             break;
@@ -753,6 +754,8 @@ static int owns(const Device *d, uint32_t ip)
         if (f->exists && f->ip_set && f->ip == ip && if_up(d, i))
             return 1;
         if (f->exists && f->hsrp[0].used | f->hsrp[1].used && hsrp_owner(d, i, ip, NULL))
+            return 1;
+        if (f->exists && vrrp_used(f) && vrrp_owner(d, i, ip, NULL))
             return 1;
     }
     return 0;

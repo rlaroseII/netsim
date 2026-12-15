@@ -62,7 +62,7 @@ void cli_answer(Session *s, const char *answer);
 
 enum { ASK_NONE, ASK_PASSWORD_ENABLE, ASK_PASSWORD_LOGIN, ASK_CONFIRM_RELOAD,
        ASK_SAVE_RELOAD, ASK_COPY_DEST, ASK_CONFIRM_ERASE, ASK_BANNER, ASK_DELETE_NAME,
-       ASK_DELETE_CONFIRM, ASK_COPY_SRCDEST, ASK_SETUP, ASK_CLEAR_OSPF, ASK_CLEAR_NAT,
+       ASK_DELETE_CONFIRM, ASK_COPY_SRCDEST, ASK_SETUP, ASK_CLEAR_OSPF, ASK_CLEAR_OSPF6, ASK_CLEAR_NAT,
        ASK_MODULUS, ASK_VTY_USER, ASK_VTY_PASS, ASK_SSH_PASS };
 int secret_match(const char *stored, const char *plain);
 void modulus_answer(Session *s, const char *a);
@@ -121,6 +121,9 @@ void login_text(Buf *b, const Device *d);
 void snoop_text(Buf *b, const Device *d);
 void snoop_if_text(Buf *b, const Device *d, int i);
 void hsrp_if_text(Buf *b, const Device *d, int i);
+void vrrp_if_text(Buf *b, const Device *d, int i);
+void ospf6_text(Buf *b, const Device *d);
+void ospf6_if_text(Buf *b, const Device *d, int i);
 void pc_type_syslog(Session *s);
 void pc_snmp(Session *s, char **t, int n);
 void pc_nslookup(Session *s, const char *name);

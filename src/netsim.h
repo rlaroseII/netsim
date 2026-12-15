@@ -46,6 +46,8 @@ typedef struct {
     int has_nh;
     int ifidx;              /* -1: none */
     int ad;
+    int metric;             /* OSPFv3's cost */
+    int inter;              /* OSPFv3: from another area (OI) */
 } Route6;
 
 typedef struct {
@@ -97,6 +99,8 @@ typedef struct {
     int ospf_p2p;           /* ip ospf network point-to-point */
     long ospf_area;         /* ip ospf PID area A: the area, else -1 */
     int ospf_pid;
+    long ospf6_area;        /* ipv6 ospf PID area A: the area, else -1 */
+    int ospf6_pid, ospf6_cost, ospf6_prio, ospf6_prio_set;
     /* filters and NAT */
     char acl_in[32], acl_out[32];   /* ip access-group NAME in/out ("": none) */
     int nat;                /* 0, NAT_INSIDE, NAT_OUTSIDE */
@@ -140,8 +144,20 @@ typedef struct {
         int prio;           /* 100 */
         int preempt;
         int used;
+        int track_if[4];    /* standby N track IF [decrement] D: tracked interfaces */
+        int track_dec[4];
+        int ntrack;
     } hsrp[2];
     int hsrp_ver;           /* standby version: 1 (0 means 1) or 2 */
+    /* VRRP: vrrp groups */
+    struct {
+        int num;
+        uint32_t vip;
+        int prio;           /* 100 */
+        int preempt;        /* on unless "no vrrp N preempt" */
+        int used;
+        char desc[64];
+    } vrrp[2];
     /* CDP and LLDP per interface; DHCP snooping and DAI trust */
     int cdp_off;            /* no cdp enable */
     int snoop_trust, dai_trust;
@@ -327,6 +343,12 @@ struct Device {
     MacEntry *macs;
     int nmacs;
     Ospf ospf;
+    struct {                /* ipv6 router ospf: OSPFv3 */
+        int pid;
+        uint32_t rid_cfg, rid;
+        int passive_default;
+        unsigned char passive[MAX_IF];
+    } ospf6;
     /* spanning tree (switches) */
     int stp_rapid;
     unsigned short stp_vprio[MAX_VLAN + 1];     /* 0: 32768 */
@@ -540,6 +562,21 @@ void hsrp_forget(void);
 extern int net_quiet;
 void hsrp_report(void);
 
+/* vrrp.c */
+int vrrp_used(const Iface *f);
+int vrrp_owner(const Device *d, int i, uint32_t ip, uint8_t mac[6]);   /* 1: d's interface i is master for ip */
+void vrrp_snapshot(void);
+void vrrp_report(void);
+void vrrp_forget(void);
+
+/* ospf6.c */
+int ospf6_on_if(const Device *d, int i, long *area);
+int ospf6_routes(Device *d, Route6 *out, int max);
+uint32_t ospf6_rid(Device *d);
+void ospf6_settle(void);
+void ospf6_forget(void);
+void ospf6_clear(Device *d);
+
 /* acl.c */
 int acl_check(Device *d, int ifidx, int out, const Packet *p);   /* an interface's list: 1 let through */
 Acl *acl_find(Device *d, const char *name);
@@ -585,7 +622,7 @@ void mac_str(const uint8_t *m, char *buf);   /* 0c00.1a2b.3c4d */
 /* the CLI (cli.c) */
 enum {
     M_USER, M_PRIV, M_CONFIG, M_IF, M_SUBIF, M_RANGE, M_LINE, M_VLAN, M_ROUTER, M_ACL_STD, M_ACL_EXT,
-    M_DHCP,
+    M_DHCP, M_ROUTER6,
     M_NMODES
 };
 
@@ -647,6 +684,7 @@ struct Session {
 void cli_begin(Session *s);                 /* the banner, the first prompt */
 void cli_key(Session *s, unsigned char c);  /* a key typed on a console */
 void cli_run_line(Session *s, const char *line);    /* a whole line (exec, configs) */
+void cli_exec_line(Session *s, const char *line);   /* one IOS line, with "| include" and the like */
 void cli_apply_config(Device *d, const char *text); /* config text, as from startup */
 void cli_prompt(Session *s);
 char *config_text(Device *d);               /* show running-config's body */

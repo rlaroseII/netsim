@@ -56,8 +56,19 @@ IOS's layouts. A command IOS has and netsim does not simulate says so.
   SLAAC on PCs, static routes (next hop, interface, link-local, floating),
   neighbor discovery, ping and traceroute, `show ipv6 interface [brief]`,
   `route`, `neighbors`.
-- **HSRP**: groups, priority, preempt, version 2, failover, `show standby
+- **OSPFv3**: `ipv6 router ospf`, `ipv6 ospf PID area A` on interfaces,
+  router ID (with the NORTRID message when there is none), passive
+  interfaces, cost, priority, DR/BDR (not preempted), loopbacks as /128,
+  `show ipv6 ospf [neighbor|interface [brief]]`, `show ipv6 route ospf`,
+  `clear ipv6 ospf process`, adjacency logs.
+- **HSRP**: groups, priority, preempt, version 2, interface tracking
+  (`standby N track IF [decrement]`), failover, `show standby [brief]`.
+- **VRRP** (version 2, `vrrp N ip`): priority, preemption (on by default),
+  the address owner at 255, the 0000.5e00.01XX MAC, failover, `show vrrp
   [brief]`.
+- **Reading the routing table**: `show ip route A.B.C.D` (the longest
+  prefix that holds the address, in detail), and IOS's output filters on
+  any show: `| include`, `| exclude`, `| begin`, `| section`.
 - **Services**: NTP (`ntp server`, `ntp master`, `clock timezone`,
   associations and status), syslog (`logging host`, `trap`, `console`,
   `buffered`, `show logging`), SNMP (communities with ACLs, location,
@@ -76,8 +87,9 @@ IOS's layouts. A command IOS has and netsim does not simulate says so.
 Cables can be moved while a lab runs: `netsim unplug DEV PORT` and
 `netsim plug DEV PORT DEV PORT`.
 
-Not simulated: EIGRP, RIP, BGP, OSPFv3, IPv6 access lists, wireless
-controllers.
+Not simulated: EIGRP, RIP, BGP, IPv6 access lists, DHCPv6, GLBP,
+wireless controllers (none is configured in the CCNA). OSPFv3 keeps one
+path per prefix (no equal-cost pair), and VRRP has no object tracking.
 
 ## A lab file
 

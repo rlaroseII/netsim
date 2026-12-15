@@ -46,10 +46,22 @@ static int members(Device *d, int i, int g, Mem *m, int max)
     return n;
 }
 
+/* the group's priority now: the configured one, less the decrement of each
+ * tracked interface whose line protocol is down (never below 0) */
+static int eff_prio(const Device *d, int i, int g)
+{
+    const Iface *f = &d->ifs[i];
+    int p = f->hsrp[g].prio;
+    for (int t = 0; t < f->hsrp[g].ntrack; t++)
+        if (!if_up(d, f->hsrp[g].track_if[t]))
+            p -= f->hsrp[g].track_dec[t];
+    return p < 0 ? 0 : p;
+}
+
 static int better(const Mem *a, const Mem *b)
 {
     const Iface *fa = &LAB.devs[a->dev].ifs[a->ifidx], *fb = &LAB.devs[b->dev].ifs[b->ifidx];
-    int pa = fa->hsrp[a->g].prio, pb = fb->hsrp[b->g].prio;
+    int pa = eff_prio(&LAB.devs[a->dev], a->ifidx, a->g), pb = eff_prio(&LAB.devs[b->dev], b->ifidx, b->g);
     return pa != pb ? pa > pb : fa->ip > fb->ip;
 }
 
@@ -100,7 +112,7 @@ static int role(Device *d, int i, int g, uint32_t *act_ip, uint32_t *stb_ip, int
     if (stb_ip && sb >= 0) {
         *stb_ip = LAB.devs[m[sb].dev].ifs[m[sb].ifidx].ip;
         if (stb_prio)
-            *stb_prio = LAB.devs[m[sb].dev].ifs[m[sb].ifidx].hsrp[m[sb].g].prio;
+            *stb_prio = eff_prio(&LAB.devs[m[sb].dev], m[sb].ifidx, m[sb].g);
     }
     return a == 0 ? H_ACTIVE : sb == 0 ? H_STANDBY : H_LISTEN;
 }
@@ -142,18 +154,24 @@ void hsrp_forget(void)
     nheld = 0;
     hsrp_snapshot();
     hsrp_report();
+    vrrp_forget();
+    ospf6_forget();
 }
 
 void hsrp_snapshot(void)
 {
+    vrrp_snapshot();
     for (int di = 0; di < LAB.ndev && di < 64; di++)
         for (int i = 0; i < LAB.devs[di].nif; i++)
             for (int g = 0; g < 2; g++)
                 snap[di][i][g] = (unsigned char)role(&LAB.devs[di], i, g, NULL, NULL, NULL);
 }
 
+/* (VRRP and OSPFv3 settle here too: this runs after every command and cable change) */
 void hsrp_report(void)
 {
+    vrrp_report();
+    ospf6_settle();
     int now[64][MAX_IF][2];
     for (int di = 0; di < LAB.ndev && di < 64; di++)
         for (int i = 0; i < LAB.devs[di].nif; i++)
@@ -274,6 +292,36 @@ int c_standby(Session *s, char **v, int n, int neg)
             f->hsrp[g].prio = neg ? 100 : atoi(v[i + 1]);
         } else if (!strcmp(what, "preempt")) {
             f->hsrp[g].preempt = !neg;
+        } else if (!strcmp(what, "track")) {
+            int ti = if_find(s->dev, v[i + 1]);
+            if (ti < 0)
+                continue;
+            int dec = 10;               /* (the default decrement) */
+            for (int q = i + 2; q < n; q++)
+                if (v[q][0] >= '0' && v[q][0] <= '9')
+                    dec = atoi(v[q]);
+            int t;
+            for (t = 0; t < f->hsrp[g].ntrack && f->hsrp[g].track_if[t] != ti; t++)
+                ;
+            if (neg) {
+                if (t < f->hsrp[g].ntrack) {
+                    for (; t + 1 < f->hsrp[g].ntrack; t++) {
+                        f->hsrp[g].track_if[t] = f->hsrp[g].track_if[t + 1];
+                        f->hsrp[g].track_dec[t] = f->hsrp[g].track_dec[t + 1];
+                    }
+                    f->hsrp[g].ntrack--;
+                }
+                continue;
+            }
+            if (t == f->hsrp[g].ntrack) {
+                if (t >= 4) {
+                    out(s, "% netsim tracks four interfaces per group\n");
+                    continue;
+                }
+                f->hsrp[g].ntrack++;
+            }
+            f->hsrp[g].track_if[t] = ti;
+            f->hsrp[g].track_dec[t] = dec;
         }
     }
     changed(s);
@@ -301,6 +349,9 @@ void hsrp_if_text(Buf *b, const Device *d, int i)
             buf_printf(b, " standby%s priority %d\n", gn, f->hsrp[g].prio);
         if (f->hsrp[g].preempt)
             buf_printf(b, " standby%s preempt\n", gn);
+        for (int t = 0; t < f->hsrp[g].ntrack; t++)
+            buf_printf(b, " standby%s track %s %d\n", gn, d->ifs[f->hsrp[g].track_if[t]].name,
+                       f->hsrp[g].track_dec[t]);
     }
 }
 
@@ -337,7 +388,7 @@ int sh_standby(Session *s, char **v, int n, int neg)
                 snprintf(ss, sizeof ss, "unknown");
             }
             if (brief) {
-                outf(s, "%-11s %-4d %-3d %c %-7s %-15s %-15s %s\n", f->shortname, f->hsrp[g].num, f->hsrp[g].prio,
+                outf(s, "%-11s %-4d %-3d %c %-7s %-15s %-15s %s\n", f->shortname, f->hsrp[g].num, eff_prio(d, i, g),
                      f->hsrp[g].preempt ? 'P' : ' ', st, as, ss, vs);
                 continue;
             }
@@ -363,8 +414,11 @@ int sh_standby(Session *s, char **v, int n, int neg)
                 outf(s, "  Standby router is %s, priority %d (expires in 9.248 sec)\n", ss, sp);
             else
                 out(s, "  Standby router is unknown\n");
-            outf(s, "  Priority %d (configured %d)\n  Group name is \"hsrp-%s-%d\" (default)\n", f->hsrp[g].prio,
-                 f->hsrp[g].prio, f->shortname, f->hsrp[g].num);
+            outf(s, "  Priority %d (configured %d)\n", eff_prio(d, i, g), f->hsrp[g].prio);
+            for (int t = 0; t < f->hsrp[g].ntrack; t++)
+                outf(s, "    Track interface %s state %s decrement %d\n", d->ifs[f->hsrp[g].track_if[t]].name,
+                     if_up(d, f->hsrp[g].track_if[t]) ? "Up" : "Down", f->hsrp[g].track_dec[t]);
+            outf(s, "  Group name is \"hsrp-%s-%d\" (default)\n", f->shortname, f->hsrp[g].num);
         }
     }
     return 0;
