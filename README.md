@@ -104,13 +104,23 @@ IOS's layouts. A command IOS has and netsim does not simulate says so.
   `/release`), `ping`, `tracert`, `arp -a`, `nslookup`, `netsh` (IPv4,
   IPv6, DNS servers), `nslookup -type=`, `ssh`, `scp`, `telnet`, `curl`, Net-SNMP's `snmpget`,
   `snmpwalk`, `snmpset`; a PC that serves syslog keeps `syslog.txt`.
+- **Linux and macOS PCs** (`os linux` or `os mac` on the device line):
+  Linux's `ip addr|route|neigh|link` (and `-br`, `-6`), `ifconfig`,
+  `hostname -I`, `/etc/resolv.conf`, `resolvectl`, `sudo dhclient [-v] [-r]`,
+  `sudo ip addr add|del|flush`, `sudo ip route add|del default via`;
+  macOS's `ifconfig`, `ipconfig getifaddr|getpacket en0`, `networksetup
+  -getinfo|-setmanual|-setdhcp|-getdnsservers|-setdnsservers Ethernet`,
+  `netstat -rn`, `route -n get default`, `arp -a`, `scutil --dns`; on both,
+  `ping` (`-c`), `traceroute` (UDP), `dig` (`+short`, `-x`, `@server`, a
+  type), BIND's `nslookup`, `curl`, `ssh`, `scp`. Changes need `sudo`. They
+  answer pings with TTL 64 (Windows: 128).
 
 Cables can be moved while a lab runs: `netsim unplug DEV PORT` and
 `netsim plug DEV PORT DEV PORT`.
 
 Not simulated: EIGRP, RIP, BGP, IPv6 access lists, DHCPv6, GLBP,
 wireless controllers (none is configured in the CCNA), TFTP and FTP copies,
-packet captures, Linux and macOS clients. OSPFv3 keeps one path per prefix
+packet captures. OSPFv3 keeps one path per prefix
 (no equal-cost pair), and VRRP has no object tracking. A switch with
 spanning tree off for a VLAN floods the BPDUs it gets, as real ones do, so
 the switches around it still see each other (and one that hears its own
@@ -137,7 +147,9 @@ interface FastEthernet0/1
 end
 ```
 
-`at X Y` places a device in the diagram (columns, rows). A `config`
+`at X Y` places a device in the diagram (columns, rows). A PC's line also
+takes `ip A/P`, `gw`, `dns`, `dhcp`, `ipv6 A/P`, `gw6`, `serve` and
+`os windows|linux|mac` (Windows unless it says). A `config`
 block is IOS configuration, typed in global configuration mode, until
 `end`.
 

@@ -872,6 +872,113 @@ int dns_resolve(Device *d, const char *name, uint32_t *ip, uint32_t *server)
     return -3;      /* no server answered */
 }
 
+/* a.b.c.d.in-addr.arpa -> the address */
+static int arpa_ip(const char *name, uint32_t *ip)
+{
+    unsigned o[4];
+    char rest[32];
+    if (sscanf(name, "%u.%u.%u.%u.%31s", &o[0], &o[1], &o[2], &o[3], rest) != 5 ||
+        (strcasecmp(rest, "in-addr.arpa") && strcasecmp(rest, "in-addr.arpa.")))
+        return -1;
+    for (int k = 0; k < 4; k++)
+        if (o[k] > 255)
+            return -1;
+    *ip = o[3] << 24 | o[2] << 16 | o[1] << 8 | o[0];
+    return 0;
+}
+
+/*
+ * A DNS question from d: to `server`, or else d's own servers. The answer's
+ * records in `ans`, a line each, "NAME\tTYPE\tVALUE" (an MX's value: "PREF
+ * HOST"; names without their final dot); *nx: the name does not exist.
+ * Returns 0 (answered), -1 (no server to ask), -3 (no server answered); *srv:
+ * the server asked last.
+ */
+int dns_query(Device *d, uint32_t server, const char *name, int type, Buf *ans, int *nx,
+              uint32_t *srv)
+{
+    static const char *T[] = { "", "A", "AAAA", "CNAME", "MX", "NS", "PTR" };
+    uint32_t list[8];
+    int n = 0;
+    *nx = 0;
+    *srv = 0;
+    if (server) {
+        list[n++] = server;
+    } else if (d->type == DEV_PC) {
+        uint32_t a;
+        if (d->dhcp && d->dhcp_dns)
+            list[n++] = d->dhcp_dns;
+        else if (d->pc_dns && ip_parse(d->pc_dns, &a) == 0)
+            list[n++] = a;
+    } else {
+        for (int k = 0; k < d->nname_server; k++)
+            list[n++] = d->name_server[k];
+    }
+    if (!n)
+        return -1;
+    int got = -1;
+    for (int k = 0; k < n && got < 0; k++) {
+        *srv = list[k];
+        PingResult r;
+        if (net_connect(d, list[k], P_UDP, 53, &r) == 0)
+            got = k;
+    }
+    if (got < 0)
+        return -3;
+    if (!type)
+        type = RR_A;
+    uint32_t ip;
+    char line[400];
+    if (type == RR_PTR) {
+        char host[64];
+        if ((arpa_ip(name, &ip) == 0 || ip_parse(name, &ip) == 0) && zone_ptr(ip, host, sizeof host) == 0) {
+            char arpa[48];
+            snprintf(arpa, sizeof arpa, "%u.%u.%u.%u.in-addr.arpa", ip & 255, (ip >> 8) & 255,
+                     (ip >> 16) & 255, ip >> 24);
+            snprintf(line, sizeof line, "%s\tPTR\t%s\n", arpa, host);
+            buf_adds(ans, line);
+        } else
+            *nx = 1;
+        return 0;
+    }
+    const char *canon = canonical(name);
+    int exists = zone_dev(name) || rec(name, RR_A, 0) || rec(name, RR_AAAA, 0) ||
+                 rec(name, RR_CNAME, 0) || rec(name, RR_MX, 0) || rec(name, RR_NS, 0);
+    if (strcmp(canon, name)) {              /* the alias first, then what it names */
+        snprintf(line, sizeof line, "%s\tCNAME\t%s\n", name, rec(name, RR_CNAME, 0)->value);
+        buf_adds(ans, line);
+        if (type == RR_CNAME)
+            return 0;
+    }
+    if (type == RR_A && zone_a(canon, &ip) == 0) {
+        char a[16];
+        ip_str(ip, a);
+        snprintf(line, sizeof line, "%s\tA\t%s\n", canon, a);
+        buf_adds(ans, line);
+    } else if (type == RR_AAAA) {
+        uint8_t a6[16];
+        if (zone_aaaa(canon, a6) == 0) {
+            char a[48];
+            ip6_str(a6, a, 0);
+            snprintf(line, sizeof line, "%s\tAAAA\t%s\n", canon, a);
+            buf_adds(ans, line);
+        }
+    } else if (type == RR_MX || type == RR_NS || type == RR_CNAME) {
+        for (int k = 0;; k++) {
+            const Record *r = rec(canon, type, k);
+            if (!r)
+                break;
+            if (type == RR_MX)
+                snprintf(line, sizeof line, "%s\tMX\t%d %s\n", canon, r->pref, r->value);
+            else
+                snprintf(line, sizeof line, "%s\t%s\t%s\n", canon, T[type], r->value);
+            buf_adds(ans, line);
+        }
+    }
+    *nx = !exists;
+    return 0;
+}
+
 int c_name_server(Session *s, char **v, int n, int neg)
 {
     Device *d = s->dev;
@@ -973,20 +1080,6 @@ int sh_hosts(Session *s, char **v, int n, int neg)
     return 0;
 }
 
-/* a.b.c.d.in-addr.arpa -> the address */
-static int arpa_ip(const char *name, uint32_t *ip)
-{
-    unsigned o[4];
-    char rest[32];
-    if (sscanf(name, "%u.%u.%u.%u.%31s", &o[0], &o[1], &o[2], &o[3], rest) != 5 ||
-        (strcasecmp(rest, "in-addr.arpa") && strcasecmp(rest, "in-addr.arpa.")))
-        return -1;
-    for (int k = 0; k < 4; k++)
-        if (o[k] > 255)
-            return -1;
-    *ip = o[3] << 24 | o[2] << 16 | o[1] << 8 | o[0];
-    return 0;
-}
 
 /*
  * nslookup [-type=A|AAAA|CNAME|MX|NS|PTR|ANY] NAME [SERVER], as Windows

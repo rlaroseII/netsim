@@ -60,6 +60,7 @@ typedef struct {
 /* --- the lab ------------------------------------------------------------------------ */
 
 enum { DEV_ROUTER, DEV_SWITCH, DEV_PC };
+enum { OS_WINDOWS, OS_LINUX, OS_MAC };   /* a PC's system: its commands and prompt */
 
 enum { SW_ACCESS, SW_TRUNK, SW_DYN_AUTO, SW_DYN_DESIRABLE };
 
@@ -449,6 +450,7 @@ struct Device {
     int nr6;
     Nd6 *nd;
     int nnd;
+    int os;                 /* a PC: OS_WINDOWS, OS_LINUX or OS_MAC */
     uint8_t pc_gw6[16];
     int pc_gw6_set;
     /* logging: levels (0-7; -1 off), the buffer, syslog hosts */
@@ -626,6 +628,8 @@ void net_trace6(Device *src, const uint8_t dst[16], PingResult *r, uint8_t hops[
 void log_deliver(Device *d, const char *stamped, const char *msg);   /* console filter, buffer, syslog */
 int log_console_ok(const Device *d, const char *msg);
 int ntp_state(const Device *d, int *stratum, uint32_t *ref, int depth);  /* 1 synchronized */
+int dns_query(Device *d, uint32_t server, const char *name, int type, Buf *ans, int *nx,
+              uint32_t *srv);
 int dns_resolve(Device *d, const char *name, uint32_t *ip, uint32_t *server);  /* 0 ok, -1 no server, -2 no name */
 int lldp_neighbor(const Device *d, int i, const Device **nd, int *nif);
 int login_blocked(Device *d);

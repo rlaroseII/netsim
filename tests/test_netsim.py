@@ -2128,6 +2128,154 @@ class Snooping(unittest.TestCase):
         self.assertIn('Invalid ARPs (Req) on Fa0/2, vlan 1.([0050.7964.0001/192.168.1.66/', ex('SW1', 'show logging'))
 
 
+OS_LAB = """lab os
+device R1 router at 14 0
+device R2 router at 38 0
+device SW1 switch at 13 8
+device WIN1 pc at 2 16 ip 192.168.1.10/24 gw 192.168.1.1 dns 10.2.2.100
+device LIN1 pc at 14 16 os linux dhcp
+device MAC1 pc at 26 16 os mac ip 192.168.1.30/24 gw 192.168.1.1 dns 10.2.2.100
+device SRV1 pc at 52 8 os linux ip 10.2.2.100/24 gw 10.2.2.1 serve dns,http
+link R1 Gi0/0 R2 Gi0/0
+link R1 Gi0/1 SW1 Gi0/1
+link SW1 Fa0/1 WIN1 eth0
+link SW1 Fa0/2 LIN1 eth0
+link SW1 Fa0/3 MAC1 eth0
+link R2 Gi0/1 SRV1 eth0
+config R1
+hostname R1
+interface GigabitEthernet0/0
+ ip address 10.0.12.1 255.255.255.252
+ no shutdown
+interface GigabitEthernet0/1
+ ip address 192.168.1.1 255.255.255.0
+ no shutdown
+ip dhcp excluded-address 192.168.1.1 192.168.1.99
+ip dhcp pool LAN
+ network 192.168.1.0 255.255.255.0
+ default-router 192.168.1.1
+ dns-server 10.2.2.100
+ip route 0.0.0.0 0.0.0.0 10.0.12.2
+end
+config R2
+hostname R2
+interface GigabitEthernet0/0
+ ip address 10.0.12.2 255.255.255.252
+ no shutdown
+interface GigabitEthernet0/1
+ ip address 10.2.2.1 255.255.255.0
+ no shutdown
+ip route 192.168.1.0 255.255.255.0 10.0.12.1
+end
+record www.example.com CNAME web.example.com
+record web.example.com A 10.2.2.100
+record example.com MX 10 mail.example.com
+record mail.example.com A 10.2.2.25
+"""
+
+
+class Clients(unittest.TestCase):
+    """A PC that runs Linux or macOS: its commands, as each prints them."""
+
+    def setUp(self):
+        lab(OS_LAB)
+
+    def test_linux_shows(self):
+        out = ex('LIN1', 'ip -br addr')
+        self.assertRegex(out, r'eth0 +UP +192\.168\.1\.100/24 fe80::')
+        out = ex('LIN1', 'ip addr')
+        self.assertIn('inet 192.168.1.100/24 brd 192.168.1.255 scope global dynamic eth0', out)
+        self.assertIn('link/ether 00:50:79:', out)
+        out = ex('LIN1', 'ip route')
+        self.assertIn('default via 192.168.1.1 dev eth0 proto dhcp src 192.168.1.100 metric 100', out)
+        self.assertIn('192.168.1.0/24 dev eth0 proto kernel scope link src 192.168.1.100', out)
+        self.assertEqual(ex('LIN1', 'hostname -I'), '192.168.1.100 \n')
+        self.assertIn('nameserver 127.0.0.53', ex('LIN1', 'cat /etc/resolv.conf'))
+        self.assertIn('Current DNS Server: 10.2.2.100', ex('LIN1', 'resolvectl status'))
+        self.assertIn('inet 192.168.1.100  netmask 255.255.255.0  broadcast 192.168.1.255', ex('LIN1', 'ifconfig'))
+        self.assertEqual(ex('LIN1', 'ipconfig'), 'ipconfig: command not found\n')
+
+    def test_linux_ping_trace(self):
+        ex('LIN1', 'ping -c 3 10.2.2.100')        # routers drop while they ARP
+        out = ex('LIN1', 'ping 10.2.2.100')
+        self.assertIn('64 bytes from 10.2.2.100: icmp_seq=1 ttl=62 time=', out)    # 64, less 2 routers
+        self.assertIn('4 packets transmitted, 4 received, 0% packet loss', out)
+        self.assertIn('192.168.1.1 dev eth0 lladdr 00:1e:13:', ex('LIN1', 'ip neigh'))
+        out = ex('LIN1', 'traceroute 10.2.2.100')
+        self.assertIn('traceroute to 10.2.2.100 (10.2.2.100), 30 hops max, 60 byte packets', out)
+        self.assertRegex(out, r' 2  10\.0\.12\.2 \(10\.0\.12\.2\)  0\.\d+ ms')
+        self.assertIn('From 10.0.12.2 icmp_seq=1 Destination Host Unreachable', ex('LIN1', 'ping -c 1 10.9.9.9'))
+        self.assertIn('ping: nope.example.com: Name or service not known', ex('LIN1', 'ping nope.example.com'))
+        self.assertIn('Reply from 192.168.1.100: bytes=32 time<1ms TTL=64', ex('WIN1', 'ping 192.168.1.100'))
+
+    def test_linux_dns(self):
+        out = ex('LIN1', 'dig www.example.com')
+        self.assertIn('status: NOERROR', out)
+        self.assertIn('www.example.com.\t\t3600\tIN\tCNAME\tweb.example.com.', out)
+        self.assertIn('web.example.com.\t\t3600\tIN\tA\t10.2.2.100', out)
+        self.assertIn(';; SERVER: 10.2.2.100#53(10.2.2.100) (UDP)', out)
+        self.assertEqual(ex('LIN1', 'dig +short www.example.com'), 'web.example.com.\n10.2.2.100\n')
+        self.assertEqual(ex('LIN1', 'dig example.com MX +short'), '10 mail.example.com.\n')
+        self.assertIn('status: NXDOMAIN', ex('LIN1', 'dig nope.example.com'))
+        out = ex('LIN1', 'nslookup www.example.com')
+        self.assertIn('Address:\t10.2.2.100#53', out)
+        self.assertIn('www.example.com\tcanonical name = web.example.com.', out)
+        self.assertIn('** server can\'t find nope.example.com: NXDOMAIN', ex('LIN1', 'nslookup nope.example.com'))
+        self.assertIn('no servers could be reached', ex('LIN1', 'dig @10.9.9.9 web.example.com'))
+
+    def test_linux_changes(self):
+        self.assertIn('Operation not permitted', ex('LIN1', 'ip addr flush dev eth0'))
+        ex('LIN1', 'sudo ip addr flush dev eth0')
+        self.assertNotIn('inet ', ex('LIN1', 'ip addr').replace('inet 127.', ''))
+        self.assertIn('Network is unreachable', ex('LIN1', 'ping -c 1 192.168.1.1'))
+        ex('LIN1', 'sudo ip addr add 192.168.1.50/24 dev eth0')
+        self.assertIn('Error: Nexthop has invalid gateway.', ex('LIN1', 'sudo ip route add default via 10.0.0.1'))
+        ex('LIN1', 'sudo ip route add default via 192.168.1.1')
+        out = ex('LIN1', 'ip route')
+        self.assertIn('default via 192.168.1.1 dev eth0 proto static metric 100', out)
+        self.assertIn('File exists', ex('LIN1', 'sudo ip route add default via 192.168.1.1'))
+        ex('LIN1', 'sudo resolvectl dns eth0 10.2.2.100')
+        self.assertIn('10.2.2.100', ex('LIN1', 'dig +short web.example.com'))
+        out = ex('LIN1', 'sudo dhclient -v eth0')
+        self.assertIn('DHCPACK of 192.168.1.', out)
+        self.assertIn('bound to 192.168.1.', out)
+        ex('LIN1', 'sudo dhclient -r eth0')
+        self.assertEqual(ex('LIN1', 'hostname -I'), '\n')
+
+    def test_mac(self):
+        out = ex('MAC1', 'ifconfig en0')
+        self.assertIn('\tinet 192.168.1.30 netmask 0xffffff00 broadcast 192.168.1.255', out)
+        self.assertIn('\tstatus: active', out)
+        self.assertEqual(ex('MAC1', 'ipconfig getifaddr en0'), '192.168.1.30\n')
+        out = ex('MAC1', 'networksetup -getinfo Ethernet')
+        self.assertIn('Manual Configuration\nIP address: 192.168.1.30\nSubnet mask: 255.255.255.0\nRouter: 192.168.1.1', out)
+        self.assertRegex(ex('MAC1', 'netstat -rn'), r'default +192\.168\.1\.1 +UGScg +en0')
+        self.assertIn('192.168.1/24', ex('MAC1', 'netstat -rn'))
+        self.assertIn('nameserver[0] : 10.2.2.100', ex('MAC1', 'scutil --dns'))
+        ex('MAC1', 'ping -c 3 10.2.2.100')
+        out = ex('MAC1', 'ping -c 2 10.2.2.100')
+        self.assertIn('64 bytes from 10.2.2.100: icmp_seq=0 ttl=62', out)
+        self.assertIn('2 packets transmitted, 2 packets received, 0.0% packet loss', out)
+        self.assertRegex(ex('MAC1', 'arp -a'), r'\? \(192\.168\.1\.1\) at 0:1e:13:[0-9a-f:]+ on en0 ifscope \[ethernet\]')
+        self.assertIn('64 hops max, 40 byte packets', ex('MAC1', 'traceroute 10.2.2.100'))
+        self.assertEqual(ex('MAC1', 'ip addr'), 'zsh: command not found: ip\n')
+        self.assertIn('as root, or with sudo', ex('MAC1', 'networksetup -setdhcp Ethernet'))
+        ex('MAC1', 'sudo networksetup -setdhcp Ethernet')
+        self.assertIn('DHCP Configuration', ex('MAC1', 'networksetup -getinfo Ethernet'))
+        self.assertIn('dhcp_message_type (uint8): ACK 0x5', ex('MAC1', 'ipconfig getpacket en0'))
+        ex('MAC1', 'sudo networksetup -setmanual Ethernet 192.168.1.31 255.255.255.0 192.168.1.1')
+        self.assertEqual(ex('MAC1', 'ipconfig getifaddr en0'), '192.168.1.31\n')
+        ex('MAC1', 'sudo networksetup -setdnsservers Ethernet 10.2.2.100')
+        self.assertEqual(ex('MAC1', 'networksetup -getdnsservers Ethernet'), '10.2.2.100\n')
+
+    def test_os_word(self):
+        path = os.path.join(TMP, 'bados.lab')
+        with open(path, 'w') as f:
+            f.write('lab bad\ndevice PC1 pc at 0 0 os amiga\n')
+        self.assertIn('os is windows, linux or mac', ns('load', path))
+
+
+
 class Diagram(unittest.TestCase):
 
     def test_draws(self):

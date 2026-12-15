@@ -69,6 +69,10 @@ void xfer_answer(Session *s, int what, const char *a);
 int c_copy_xfer(Session *, char **, int, int);
 int c_scp_server(Session *, char **, int, int);
 int pc_scp(Session *s, char **t, int n);
+void pc_unix_begin(Session *s);         /* pc_unix.c: a Linux or macOS PC */
+void pc_unix_prompt(Session *s, char *p, size_t n);
+void pc_unix_run(Session *s, char **t, int n);
+int pc_curl_cmd(Session *s, const char *url);
 int pc_dir(Session *s);
 int pc_type_file(Session *s, const char *name);
 void pc_scp_finish(Session *s, const char *pw);

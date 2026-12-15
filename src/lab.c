@@ -533,6 +533,19 @@ int lab_load(const char *path, char *err, size_t errlen)
                     }
                     d->pc_gw6_set = 1;
                     k++;
+                } else if (!strcmp(tok[k], "os") && k + 1 < nt && type == DEV_PC) {
+                    const char *o = tok[k + 1];
+                    if (!strcmp(o, "windows"))
+                        d->os = OS_WINDOWS;
+                    else if (!strcmp(o, "linux"))
+                        d->os = OS_LINUX;
+                    else if (!strcmp(o, "mac") || !strcmp(o, "macos"))
+                        d->os = OS_MAC;
+                    else {
+                        rc = fail(err, errlen, ln, "os is windows, linux or mac", o);
+                        break;
+                    }
+                    k++;
                 } else if (!strcmp(tok[k], "gw") && k + 1 < nt && type == DEV_PC) {
                     if (ip_parse(tok[k + 1], &d->default_gw) < 0) {
                         rc = fail(err, errlen, ln, "not an address", tok[k + 1]);

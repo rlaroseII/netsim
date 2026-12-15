@@ -588,6 +588,13 @@ void cli_prompt(Session *s)
 {
     if (s->script)
         return;
+    if (s->pc && s->dev->os != OS_WINDOWS) {
+        char p[96];
+        pc_unix_prompt(s, p, sizeof p);
+        s->prompt_len = (int)strlen(p);
+        sess_out(s, p);
+        return;
+    }
     if (s->pc) {
         sess_out(s, "C:\\>");
         s->prompt_len = 4;

@@ -17,7 +17,10 @@ static void dash_mac(const uint8_t *m, char *b)
 
 void pc_begin(Session *s)
 {
-    sess_out(s, "\nMicrosoft Windows [Version 10.0.19045.3803]\n(netsim)\n\n");
+    if (s->dev->os != OS_WINDOWS)
+        pc_unix_begin(s);
+    else
+        sess_out(s, "\nMicrosoft Windows [Version 10.0.19045.3803]\n(netsim)\n\n");
     cli_prompt(s);
 }
 
@@ -326,6 +329,14 @@ static void arp_a(Session *s)
     outf(s, "  %-21s %-21s %-10s\n", ip, "ff-ff-ff-ff-ff-ff", "static");
 }
 
+static void curl(Session *s, const char *url);
+
+int pc_curl_cmd(Session *s, const char *url)
+{
+    curl(s, url);
+    return 0;
+}
+
 /* curl http://IP[:port]/ : a web server answers with a line saying who it is */
 static void curl(Session *s, const char *url)
 {
@@ -538,6 +549,10 @@ void pc_run_line(Session *s, const char *line)
         return;
     if (pc_remote(s, t, n))
         return;
+    if (s->dev->os != OS_WINDOWS) {
+        pc_unix_run(s, t, n);
+        return;
+    }
     if (!strcasecmp(t[0], "ipconfig")) {
         if (n > 1 && !strcasecmp(t[1], "/all"))
             ipconfig(s, 1);

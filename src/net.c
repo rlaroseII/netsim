@@ -921,7 +921,7 @@ void net_ping(Device *src, uint32_t dst, uint32_t src_ip, PingResult *r)
     if (st == FW_DELIVERED) {
         r->ok = answer(who, &p, src, src_ip, P_ICMP);
         r->hops = 1;
-        r->ttl = (who->type == DEV_PC ? 128 : 255) - g_routers;
+        r->ttl = (who->type != DEV_PC ? 255 : who->os == OS_WINDOWS ? 128 : 64) - g_routers;
     } else if (st == FW_UNREACH) {
         r->unreachable = error_back(who, who_ip, &orig, src);
         r->admin = g_admin;
@@ -987,8 +987,8 @@ void net_trace(Device *src, uint32_t dst, PingResult *r)
     uint32_t src_ip = source_for(src, dst);
     if (!src_ip)
         return;
-    /* IOS traces with UDP to high ports; Windows with ICMP echoes */
-    int udp = src->type != DEV_PC;
+    /* IOS, Linux and macOS trace with UDP to high ports; Windows with ICMP echoes */
+    int udp = src->type != DEV_PC || src->os != OS_WINDOWS;
     for (int ttl = 1; ttl <= 30; ttl++) {
         int reached = 0, unreach = 0;
         r->hops = ttl;
@@ -1217,7 +1217,7 @@ void net_ping6(Device *src, const uint8_t dst[16], PingResult *r)
         Device *b;
         uint8_t b6[16];
         r->ok = forward6(who, -1, me, 64, &b, b6, 0) == FW_DELIVERED && b == src;
-        r->ttl = (who->type == DEV_PC ? 128 : 64) - routers;
+        r->ttl = (who->type == DEV_PC && who->os == OS_WINDOWS ? 128 : 64) - routers;
     } else if (st == FW_UNREACH) {
         buf_free(&path);
         Device *b;
