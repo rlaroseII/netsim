@@ -10,6 +10,7 @@
  * had blocked the rest.
  */
 #define _POSIX_C_SOURCE 200809L
+#include "capture.h"
 #include "netsim.h"
 
 #include <stdarg.h>
@@ -556,6 +557,106 @@ static void path_through(Flood *f, int k)
     }
 }
 
+/* --- what a capture sees ----------------------------------------------------------------------------- */
+
+const uint8_t *if_mac(const Device *d, int i)
+{
+    return d->ifs[i].kind == IF_SUB ? d->ifs[d->ifs[i].parent].mac : d->ifs[i].mac;
+}
+
+/* the 802.1Q tag a frame in VLAN v carries on port i of switch d */
+static int sw_tag(const Device *d, int i, int v)
+{
+    return sw_oper_mode(d, i) == SW_TRUNK && v != d->ifs[i].native_vlan ? v : 0;
+}
+
+/* the port node k of a flood stands for, as a capture sees it; 0 if none */
+static int flood_pt(const Flood *f, int k, CapPt *pt)
+{
+    const Node *n = &f->n[k];
+    const Device *d = &LAB.devs[n->dev];
+    if (n->endpoint == -3) {                /* the sender */
+        const Iface *x = &d->ifs[n->port];
+        if (x->kind == IF_SUB) {
+            *pt = (CapPt){ n->dev, x->parent, 1, x->encap_native ? 0 : x->encap_vlan };
+            return 1;
+        }
+        if (x->kind != IF_PHYS && x->kind != IF_NIC)
+            return 0;
+        *pt = (CapPt){ n->dev, n->port, 1, 0 };
+        return 1;
+    }
+    if (n->port < 0)
+        return 0;                           /* a switch's own SVI: no wire */
+    if (n->endpoint == -2 || n->endpoint == -1) {
+        *pt = (CapPt){ n->dev, n->port, n->endpoint == -2, sw_tag(d, n->port, n->vlan) };
+        return 1;
+    }
+    *pt = (CapPt){ n->dev, n->port, 0, d->type == DEV_ROUTER ? n->vlan : 0 };
+    return 1;
+}
+
+static CapPt g_hop[96];     /* the ports the last frame arp_resolve sent crossed, in order */
+static int g_nhop;
+
+static void hop_chain(const Flood *f, int hit)
+{
+    int chain[96], n = 0;
+    for (int x = hit; x >= 0 && n < 96; x = x ? f->n[x].parent : -1)
+        chain[n++] = x;
+    g_nhop = 0;
+    for (int i = n - 1; i >= 0; i--)
+        if (flood_pt(f, chain[i], &g_hop[g_nhop]))
+            g_nhop++;
+}
+
+/* the same ports the other way */
+static int hop_back(CapPt *out)
+{
+    for (int i = 0; i < g_nhop; i++) {
+        out[i] = g_hop[g_nhop - 1 - i];
+        out[i].out = !out[i].out;
+    }
+    return g_nhop;
+}
+
+static void flood_record(const Flood *f, const uint8_t *fr, int len)
+{
+    CapPt *pts = xmalloc((size_t)(f->nn ? f->nn : 1) * sizeof *pts);
+    int n = 0;
+    for (int k = 0; k < f->nn; k++)
+        if (flood_pt(f, k, &pts[n]))
+            n++;
+    cap_record(pts, n, fr, len);
+    free(pts);
+}
+
+void net_cap_l2(Device *d, int i, Device *to, int ti, int toward_d, const uint8_t *frame, int len)
+{
+    if (!cap_on())
+        return;
+    Flood f;
+    flood(d, i, &f);
+    if (!to) {
+        flood_record(&f, frame, len);
+        free(f.n);
+        return;
+    }
+    int hit = -1, td = dev_index(to);
+    for (int k = 0; k < f.nn && hit < 0; k++)
+        if (f.n[k].dev == td && f.n[k].endpoint == ti)
+            hit = k;
+    if (hit >= 0) {
+        hop_chain(&f, hit);
+        CapPt back[96];
+        if (toward_d)
+            cap_record(back, hop_back(back), frame, len);
+        else
+            cap_record(g_hop, g_nhop, frame, len);
+    }
+    free(f.n);
+}
+
 /* --- DHCP snooping and dynamic ARP inspection ------------------------------------------------------ */
 
 static int in_list(const int *l, int n, int v)
@@ -649,7 +750,12 @@ int l2_hops(Device *d, int i, int rdev, int rif, int *sw, int *cport, int *sport
 static int arp_resolve(Device *d, int i, uint32_t target, int *rdev, int *rif, int *answered_by_proxy)
 {
     Flood f;
+    int fresh = cap_on() && !arp_has(d, target);    /* a capture sees the request and the reply */
     flood(d, i, &f);
+    if (fresh) {
+        uint8_t fr[64];
+        flood_record(&f, fr, cap_arp_frame(fr, 1, if_mac(d, i), d->ifs[i].ip, NULL, target));
+    }
     int hit = -1, virt = 0;
     uint8_t vmac[6];
     *answered_by_proxy = 0;
@@ -735,6 +841,15 @@ static int arp_resolve(Device *d, int i, uint32_t target, int *rdev, int *rif, i
             mac_learn(&LAB.devs[n->dev], emac, n->vlan, n->port);
     }
     path_through(&f, hit);
+    if (cap_on()) {
+        hop_chain(&f, hit);
+        if (fresh) {
+            uint8_t fr[64];
+            CapPt back[96];
+            int len = cap_arp_frame(fr, 2, emac, target, if_mac(d, i), d->ifs[i].ip);
+            cap_record(back, hop_back(back), fr, len);
+        }
+    }
     *rdev = h->dev;
     *rif = h->endpoint;
     /* a duplex mismatch on the way loses frames (late collisions, CRC errors) */
@@ -774,6 +889,22 @@ static int owns(const Device *d, uint32_t ip)
 }
 
 static int g_admin;         /* the unreachable was an access list's */
+static int g_ttl_off;       /* the sender's TTL less forward()'s 255 */
+static int g_wire_in;       /* the TTL the packet last arrived with */
+
+static int start_ttl(const Device *d)
+{
+    return d->type != DEV_PC ? 255 : d->os == OS_WINDOWS ? 128 : 64;
+}
+
+static const uint8_t *arp_mac(const Device *d, uint32_t ip)
+{
+    static const uint8_t none[6];
+    for (int k = 0; k < d->narp; k++)
+        if (d->arp[k].ip == ip)
+            return d->arp[k].mac;
+    return none;
+}
 
 /*
  * A packet is at d (arrived on in_if, or -1 at its source). Follows it,
@@ -784,6 +915,12 @@ static int g_admin;         /* the unreachable was an access list's */
 static int forward(Device *d, int in_if, Packet *p, int ttl, int *arp_miss, Device **who, uint32_t *who_ip,
                    int hops)
 {
+    if (in_if < 0) {
+        g_ttl_off = ttl == 255 ? start_ttl(d) - 255 : 0;
+        if (cap_on())
+            cap_new_id();
+    } else
+        g_wire_in = ttl + g_ttl_off;
     if (in_if >= 0 && d->type == DEV_ROUTER) {
         if (!acl_check(d, in_if, 0, p)) {
             *who = d;
@@ -849,6 +986,11 @@ static int forward(Device *d, int in_if, Packet *p, int ttl, int *arp_miss, Devi
             *arp_miss = 1;
         return FW_DROPPED;
     }
+    if (cap_on()) {
+        uint8_t fr[1600];
+        int len = cap_ip_frame(fr, arp_mac(d, target), if_mac(d, ifidx), p, ttl + g_ttl_off);
+        cap_record(g_hop, g_nhop, fr, len);
+    }
     Device *e = &LAB.devs[rd];
     return forward(e, ri, p, ttl, arp_miss, who, who_ip, hops + 1);
 }
@@ -881,10 +1023,13 @@ static int answer(Device *who, const Packet *at, Device *src, uint32_t src_ip, i
     return rst == FW_DELIVERED && b == src && back.dst == src_ip;
 }
 
-/* an error (unreachable, time exceeded) from `who` back to the sender */
-static int error_back(Device *who, uint32_t who_ip, const Packet *orig, Device *src)
+/* an error (unreachable, time exceeded) from `who` back to the sender: ICMP type and code */
+static int error_back(Device *who, uint32_t who_ip, const Packet *orig, Device *src, int type, int code)
 {
-    Packet back = { who_ip, orig->src, P_ICMP, orig->sport, orig->sport, 3, 0 };
+    Packet back = { who_ip, orig->src, P_ICMP, orig->sport, orig->sport, type, 0 };
+    capx.inner = *orig;
+    capx.inner_ttl = type == 11 ? 1 : g_wire_in;
+    capx.icmp_code = code;
     Device *b;
     uint32_t bip;
     buf_free(&path);
@@ -911,6 +1056,10 @@ void net_ping(Device *src, uint32_t dst, uint32_t src_ip, PingResult *r)
     g_admin = 0;
     Packet p = { src_ip, dst, P_ICMP, echo_id, echo_id, 8, 0 };
     echo_id = echo_id % 65000 + 1;
+    static int seq;
+    capx.echo_os = src->type == DEV_PC ? src->os : -1;
+    capx.echo_seq = net_echo_seq ? net_echo_seq : ++seq & 0xffff;     /* Linux and macOS count each run */
+    net_echo_seq = 0;
     Packet orig = p;
     int st = forward(src, -1, &p, 255, &miss, &who, &who_ip, 0);
     r->src_arp_fail = g_src_fail;
@@ -923,12 +1072,25 @@ void net_ping(Device *src, uint32_t dst, uint32_t src_ip, PingResult *r)
         r->hops = 1;
         r->ttl = (who->type != DEV_PC ? 255 : who->os == OS_WINDOWS ? 128 : 64) - g_routers;
     } else if (st == FW_UNREACH) {
-        r->unreachable = error_back(who, who_ip, &orig, src);
+        r->unreachable = error_back(who, who_ip, &orig, src, 3, g_admin ? 13 : 1);
         r->admin = g_admin;
         r->hop_ip[0] = who_ip;
         r->from = who_ip;
     }
+    cap_tick(src->type == DEV_PC ? 1.0 : 0.002);    /* a PC pings once a second; IOS sends them back to back */
     buf_free(&path);
+}
+
+TcpConn net_last_conn;
+int net_echo_seq;
+
+static void tcp_seg(int flags, uint32_t seq, uint32_t ack, const void *data, int len)
+{
+    capx.tcp_flags = flags;
+    capx.tcp_seq = seq;
+    capx.tcp_ack = ack;
+    capx.tcp_data = data;
+    capx.tcp_len = len;
 }
 
 int net_connect(Device *src, uint32_t dst, int proto, int port, PingResult *r)
@@ -941,7 +1103,11 @@ int net_connect(Device *src, uint32_t dst, int proto, int port, PingResult *r)
     if (!src_ip)
         return 3;
     static int eph = 49152;
+    static uint32_t isn = 0x3c1f9a07;
     eph = eph >= 65000 ? 49152 : eph + 1;
+    isn = isn * 1103515245u + 12345u;
+    uint32_t isn_c = isn, isn_s = isn * 2654435761u;
+    int rc = 3;
     /* a connection tries a few times, as TCP does: ARP has time to finish
      * (each cold hop drops one try, there and back) */
     for (int attempt = 0; attempt < 8; attempt++) {
@@ -952,33 +1118,107 @@ int net_connect(Device *src, uint32_t dst, int proto, int port, PingResult *r)
         int miss = 0;
         g_admin = 0;
         buf_free(&path);
+        tcp_seg(TH_SYN, isn_c, 0, NULL, 0);
         int st = forward(src, -1, &p, 255, &miss, &who, &who_ip, 0);
         if (miss)
             continue;
         if (st == FW_DELIVERED) {
             uint32_t reached = p.dst;   /* after any NAT on the way */
+            tcp_seg(TH_SYN | TH_ACK, isn_s, isn_c + 1, NULL, 0);
             int ok = answer(who, &p, src, src_ip, proto);
             buf_free(&path);
             r->from = reached;
-            if (ok)
-                return 0;
+            if (ok) {
+                net_last_conn = (TcpConn){ src, src_ip, dst, eph, port, isn_c, isn_s, isn_c + 1, isn_s + 1, who, p, 1 };
+                if (proto == P_TCP && cap_on()) {   /* the handshake's third segment */
+                    Packet a = { src_ip, dst, P_TCP, eph, port, 0, 1 };
+                    Device *w2;
+                    uint32_t w2ip;
+                    tcp_seg(TH_ACK, isn_c + 1, isn_s + 1, NULL, 0);
+                    forward(src, -1, &a, 255, NULL, &w2, &w2ip, 0);
+                    buf_free(&path);
+                }
+                rc = 0;
+                break;
+            }
             continue;
         }
         if (st == FW_REFUSED) {
-            int ok = answer(who, &p, src, src_ip, proto);
+            int ok;
+            if (proto == P_UDP)     /* no one on that port: ICMP says so */
+                ok = error_back(who, p.dst, &p, src, 3, 3);
+            else {
+                tcp_seg(TH_RST | TH_ACK, 0, isn_c + 1, NULL, 0);
+                ok = answer(who, &p, src, src_ip, proto);
+            }
             buf_free(&path);
-            return ok ? 1 : 3;
+            rc = ok ? 1 : 3;
+            break;
         }
         if (st == FW_UNREACH) {
-            r->unreachable = error_back(who, who_ip, &orig, src);
+            r->unreachable = error_back(who, who_ip, &orig, src, 3, g_admin ? 13 : 1);
             r->admin = g_admin;
             r->from = who_ip;
             buf_free(&path);
-            return r->unreachable ? 2 : 3;
+            rc = r->unreachable ? 2 : 3;
+            break;
         }
     }
+    tcp_seg(0, 0, 0, NULL, 0);
     buf_free(&path);
-    return 3;
+    return rc;
+}
+
+/* a segment of an open connection, for a capture to see: from the client, or back from the server */
+void net_tcp_send(TcpConn *c, int from_server, int flags, const void *data, int len)
+{
+    if (!c->open || !cap_on())
+        return;
+    Device *w;
+    uint32_t wip;
+    int fin = flags & TH_FIN ? 1 : 0;
+    if (!from_server) {
+        Packet p = { c->src_ip, c->dst, P_TCP, c->sport, c->dport, 0, 1 };
+        tcp_seg(flags, c->c_nxt, c->s_nxt, data, len);
+        forward(c->src, -1, &p, 255, NULL, &w, &wip, 0);
+        c->c_nxt += (uint32_t)(len + fin);
+    } else {
+        Packet p = { c->at.dst, c->at.src, P_TCP, c->at.dport, c->at.sport, 0, 1 };
+        tcp_seg(flags, c->s_nxt, c->c_nxt, data, len);
+        forward(c->who, -1, &p, 255, NULL, &w, &wip, 0);
+        c->s_nxt += (uint32_t)(len + fin);
+    }
+    tcp_seg(0, 0, 0, NULL, 0);
+    buf_free(&path);
+}
+
+void net_tcp_close(TcpConn *c)
+{
+    net_tcp_send(c, 0, TH_FIN | TH_ACK, NULL, 0);
+    net_tcp_send(c, 1, TH_FIN | TH_ACK, NULL, 0);
+    net_tcp_send(c, 0, TH_ACK, NULL, 0);
+    c->open = 0;
+}
+
+/* a UDP request (and its answer, if rep) with these payloads: what a capture sees of DHCP's relay */
+int net_udp_exchange(Device *src, uint32_t dst, int sport, int dport, const uint8_t *req, int rlen,
+                     const uint8_t *rep, int plen)
+{
+    uint32_t src_ip = source_for(src, dst);
+    if (!src_ip)
+        return -1;
+    CapCtx keep = capx;
+    capx.req = req, capx.req_len = rlen, capx.rep = rep, capx.rep_len = plen;
+    Packet p = { src_ip, dst, P_UDP, sport, dport, 0, 0 };
+    Device *who;
+    uint32_t wip;
+    buf_free(&path);
+    int st = forward(src, -1, &p, 255, NULL, &who, &wip, 0);
+    if ((st == FW_DELIVERED || st == FW_REFUSED) && rep)
+        answer(who, &p, src, src_ip, P_UDP);
+    buf_free(&path);
+    capx = keep;
+    return st == FW_DELIVERED || st == FW_REFUSED ? 0 : -1;
 }
 
 void net_trace(Device *src, uint32_t dst, PingResult *r)
@@ -996,8 +1236,10 @@ void net_trace(Device *src, uint32_t dst, PingResult *r)
             buf_free(&path);
             Device *who;
             uint32_t who_ip;
-            Packet p = { src_ip, dst, udp ? P_UDP : P_ICMP, 49152 + ttl * 3 + probe, 33434 + ttl * 3 + probe,
-                         udp ? 0 : 8, 0 };
+            Packet p = { src_ip, dst, udp ? P_UDP : P_ICMP, udp ? 49152 + ttl * 3 + probe : 1,
+                         33434 + ttl * 3 + probe, udp ? 0 : 8, 0 };     /* Windows: one echo id */
+            capx.echo_os = src->type == DEV_PC ? src->os : -1;
+            capx.echo_seq = (capx.echo_seq + 1) & 0xffff;
             Packet orig = p;
             g_admin = 0;
             int st = forward(src, -1, &p, ttl, NULL, &who, &who_ip, 0);
@@ -1007,7 +1249,8 @@ void net_trace(Device *src, uint32_t dst, PingResult *r)
             if (st == FW_DELIVERED && !udp)
                 back = answer(who, &p, src, src_ip, P_ICMP);
             else
-                back = error_back(who, st == FW_REFUSED || st == FW_DELIVERED ? p.dst : who_ip, &orig, src);
+                back = error_back(who, st == FW_REFUSED || st == FW_DELIVERED ? p.dst : who_ip, &orig, src,
+                                  st == FW_TTL ? 11 : 3, st == FW_TTL ? 0 : st == FW_UNREACH ? (g_admin ? 13 : 1) : 3);
             if (!back)
                 continue;
             r->probes[ttl - 1] |= (unsigned char)(1 << probe);

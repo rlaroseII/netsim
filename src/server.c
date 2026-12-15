@@ -13,6 +13,7 @@
  *   STOP             save and quit
  */
 #define _POSIX_C_SOURCE 200809L
+#include "capture.h"
 #include "cli.h"
 
 #include <errno.h>
@@ -400,8 +401,8 @@ static void run_exec(Client *c)
 
 static void first_line(Client *c, char *line)
 {
-    char cmd[16] = "", arg[300] = "";
-    sscanf(line, "%15s %299[^\n]", cmd, arg);
+    char cmd[16] = "", arg[1200] = "";
+    sscanf(line, "%15s %1199[^\n]", cmd, arg);
     if (!strcmp(cmd, "CONSOLE") || !strcmp(cmd, "EXEC")) {
         Device *d = dev_find(arg);
         if (!d) {
@@ -428,6 +429,7 @@ static void first_line(Client *c, char *line)
     } else if (!strcmp(cmd, "LOAD")) {
         char err[400];
         close_consoles("the lab was replaced");
+        cap_reset();
         net_quiet = 1;
         int rc = lab_load(arg, err, sizeof err);
         net_quiet = 0;
@@ -446,6 +448,7 @@ static void first_line(Client *c, char *line)
             char path[1024], err[400];
             snprintf(path, sizeof path, "%s", LAB.file);
             close_consoles("the lab was reset");
+            cap_reset();
             net_quiet = 1;
             int rc = lab_load(path, err, sizeof err);
             net_quiet = 0;
@@ -482,6 +485,12 @@ static void first_line(Client *c, char *line)
         hsrp_report();
         free(before);
         reply(c, rc < 0 ? "ERR %s\n" : "OK\n", err);
+        c->done = 1;
+    } else if (!strcmp(cmd, "CAPTURE")) {
+        Buf o = { 0 };
+        cap_host(arg, &o);
+        write_all(c->fd, o.s ? o.s : "", o.len);
+        buf_free(&o);
         c->done = 1;
     } else if (!strcmp(cmd, "PATH")) {
         reply(c, "%s\n", LAB.last_path ? LAB.last_path : "");

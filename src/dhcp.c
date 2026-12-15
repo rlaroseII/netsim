@@ -6,6 +6,7 @@
  * lists and routing let it through both ways.
  */
 #define _POSIX_C_SOURCE 200809L
+#include "capture.h"
 #include "cli.h"
 
 #include <stdlib.h>
@@ -88,10 +89,48 @@ static uint32_t allocate(Device *srv, DhcpPool *p, const uint8_t *mac, int ifidx
     return 0;
 }
 
+/* a DHCP message between a client and the router on its segment, for a capture */
+static void dora_l2(Device *d, int i, Device *r, int j, int type, uint32_t xid, uint32_t yiaddr, uint32_t giaddr,
+                    uint32_t srvid, const DhcpPool *p)
+{
+    static const uint8_t bc[6] = { 255, 255, 255, 255, 255, 255 };
+    uint8_t msg[400], fr[600];
+    const uint8_t *cmac = if_mac(d, i);
+    int from_client = type == 1 || type == 3;
+    int ml = cap_dhcp_msg(msg, type, xid, cmac, 0, from_client ? 0 : yiaddr, from_client ? 0 : giaddr, srvid,
+                          p ? p->mask : 0, p && p->ngw ? p->gw[0] : 0, p && p->ndns ? p->dns[0] : 0,
+                          type == 3 ? yiaddr : 0);
+    int len;
+    if (from_client || !r) {
+        len = cap_udp_frame(fr, bc, cmac, 0, 0xffffffffu, d->os == OS_WINDOWS ? 128 : 64, 68, 67, msg, ml);
+        net_cap_l2(d, i, NULL, 0, 0, fr, len);
+    } else {
+        len = cap_udp_frame(fr, cmac, if_mac(r, j), r->ifs[j].ip, yiaddr, 255, 67, 68, msg, ml);
+        net_cap_l2(d, i, r, j, 1, fr, len);
+    }
+}
+
+/* the relay's leg: the client's message to the server, and the answer back */
+static void dora_relay(Device *r, uint32_t to, int type, uint32_t xid, const uint8_t *cmac, uint32_t yiaddr,
+                       uint32_t giaddr, uint32_t srvid, const DhcpPool *p)
+{
+    uint8_t q[400], a[400];
+    int ql = cap_dhcp_msg(q, type, xid, cmac, 0, 0, giaddr, type == 3 ? srvid : 0, 0, 0, 0, type == 3 ? yiaddr : 0);
+    int al = cap_dhcp_msg(a, type == 1 ? 2 : 5, xid, cmac, 0, yiaddr, giaddr, srvid, p->mask,
+                          p->ngw ? p->gw[0] : 0, p->ndns ? p->dns[0] : 0, 0);
+    net_udp_exchange(r, to, 67, 67, q, ql, a, al);
+}
+
 int dhcp_request(Device *d, int i, uint32_t *ip, uint32_t *mask, uint32_t *gw, uint32_t *dns, uint32_t *server)
 {
     if (!if_up(d, i))
         return -1;
+    static uint32_t xseed = 0x5f3a91c2;
+    xseed = xseed * 1664525u + 1013904223u;
+    uint32_t xid = xseed;
+    int capturing = cap_on();
+    if (capturing)          /* the Discover goes out whatever answers it */
+        dora_l2(d, i, NULL, 0, 1, xid, 0, 0, 0, NULL);
     int pd[64], pi[64];
     int n = segment_peers(d, i, pd, pi, 64);
     for (int k = 0; k < n; k++) {
@@ -124,7 +163,10 @@ int dhcp_request(Device *d, int i, uint32_t *ip, uint32_t *mask, uint32_t *gw, u
                     continue;
                 /* relayed by unicast from the relay to the server, and back to the relay */
                 PingResult pr;
-                if (net_connect(r, hip, P_UDP, 67, &pr) != 0)
+                cap_hold++;     /* can the relay reach it: the relayed messages come below */
+                int st = net_connect(r, hip, P_UDP, 67, &pr);
+                cap_hold--;
+                if (st != 0)
                     continue;
                 srv = s;
             }
@@ -180,6 +222,16 @@ int dhcp_request(Device *d, int i, uint32_t *ip, uint32_t *mask, uint32_t *gw, u
         *gw = p->ngw ? p->gw[0] : 0;
         *dns = p->ndns ? p->dns[0] : 0;
         *server = srv == r ? giaddr : srv->ifs[srv_if].ip;
+        if (capturing) {
+            uint32_t sip = *server;
+            if (srv != r)
+                dora_relay(r, sip, 1, xid, if_mac(d, i), a, giaddr, sip, p);
+            dora_l2(d, i, r, j, 2, xid, a, giaddr, sip, p);
+            dora_l2(d, i, NULL, 0, 3, xid, a, 0, sip, NULL);
+            if (srv != r)
+                dora_relay(r, sip, 3, xid, if_mac(d, i), a, giaddr, sip, p);
+            dora_l2(d, i, r, j, 5, xid, a, giaddr, sip, p);
+        }
         return 0;
     }
     return -1;

@@ -10,6 +10,7 @@
  * privilege 15, as IOS requires.
  */
 #define _POSIX_C_SOURCE 200809L
+#include "capture.h"
 #include "cli.h"
 #include <ctype.h>
 #include <stdlib.h>
@@ -26,7 +27,7 @@ static int file_find(const Device *d, const char *name)
     return -1;
 }
 
-static int file_put(Device *d, const char *name, const char *data)
+int file_put(Device *d, const char *name, const char *data)
 {
     int k = file_find(d, name);
     if (k < 0) {

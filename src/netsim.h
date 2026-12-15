@@ -584,6 +584,17 @@ typedef struct {
     int itype;              /* ICMP: 8 echo, 0 echo-reply, 3 unreachable, 11 time exceeded */
     int ack;                /* TCP: not the first packet (what "established" matches) */
 } Packet;
+
+/* one TCP connection's numbers, for the segments after the handshake */
+typedef struct {
+    Device *src;            /* the client */
+    uint32_t src_ip, dst;
+    int sport, dport;
+    uint32_t isn_c, isn_s, c_nxt, s_nxt;
+    Device *who;            /* the server, and the SYN as it arrived there (after NAT) */
+    Packet at;
+    int open;
+} TcpConn;
 void net_ping(Device *src, uint32_t dst, uint32_t src_ip, PingResult *r);
 /* a TCP connection or UDP request from src to dst:port: 0 answered, 1 refused
  * (nothing listens), 2 unreachable (r->from says who), 3 no answer */
@@ -764,6 +775,7 @@ struct Session {
     Device *rdev;           /* a device whose login is being asked */
     uint32_t pending_to, pending_from;
     int pending_ssh;
+    TcpConn conn;           /* the telnet or ssh connection, for a capture */
     char user[32];
     uint32_t from;          /* this session's source address, on a vty */
 };
@@ -779,6 +791,7 @@ void sess_out(Session *s, const char *text);        /* \n becomes \r\n */
 void sess_printf(Session *s, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 
 /* a message from a device to its consoles (%LINK-3-UPDOWN ...) */
+int file_put(Device *d, const char *name, const char *data);  /* xfer.c: a PC's file, a flash file */
 void dev_log(Device *d, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 void dev_log_later(Device *d, int ms, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
 /* the server delivers them (server.c) */

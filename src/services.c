@@ -5,6 +5,7 @@
  * login protections (security passwords min-length, login block-for).
  */
 #define _POSIX_C_SOURCE 200809L
+#include "capture.h"
 #include "cli.h"
 
 #include <ctype.h>
@@ -78,9 +79,15 @@ void log_deliver(Device *d, const char *stamped, const char *msg)
     if (sev > d->log_trap)
         return;
     d->log_trap_count++;
+    char wire[600];         /* what goes to the server: <PRI> then the message (facility local7) */
+    snprintf(wire, sizeof wire, "<%d>%d: %s", 23 * 8 + sev, d->log_trap_count, stamped);
     for (int k = 0; k < d->nlog_host; k++) {
         PingResult r;
-        if (net_connect(d, d->log_host[k], P_UDP, 514, &r) != 0)
+        capx.req = (const uint8_t *)wire;
+        capx.req_len = (int)strlen(wire);
+        int st = net_connect(d, d->log_host[k], P_UDP, 514, &r);
+        cap_payload_clear();
+        if (st != 0)
             continue;
         Device *srv = owner4(r.from ? r.from : d->log_host[k]);
         if (!srv || srv->type != DEV_PC)
@@ -236,7 +243,17 @@ void pc_type_syslog(Session *s)
 
 static int ntp_depth;
 
+static int ntp_state_x(const Device *dd, int *stratum, uint32_t *ref, int depth);
+
 int ntp_state(const Device *dd, int *stratum, uint32_t *ref, int depth)
+{
+    cap_hold++;             /* worked out when asked: not packets a capture sees */
+    int r = ntp_state_x(dd, stratum, ref, depth);
+    cap_hold--;
+    return r;
+}
+
+static int ntp_state_x(const Device *dd, int *stratum, uint32_t *ref, int depth)
 {
     Device *d = (Device *)dd;
     (void)depth;
@@ -387,7 +404,9 @@ int sh_ntp_assoc(Session *s, char **v, int n, int neg)
         int sst = 16;
         uint32_t sref = 0;
         PingResult pr;
+        cap_hold++;
         int ok = srv && ntp_state(srv, &sst, &sref, 1) && net_connect(d, d->ntp_server[k], P_UDP, 123, &pr) == 0;
+        cap_hold--;
         if (!ok)
             snprintf(rc, sizeof rc, ".INIT.");
         else if (srv->type == DEV_PC)
@@ -838,6 +857,8 @@ static int zone_lookup(const char *name, uint32_t *ip)
     return zone_a(name, ip);
 }
 
+static void dns_wire(const char *name, int type);
+
 int dns_resolve(Device *d, const char *name, uint32_t *ip, uint32_t *server)
 {
     *server = 0;
@@ -862,14 +883,23 @@ int dns_resolve(Device *d, const char *name, uint32_t *ip, uint32_t *server)
     }
     if (!n)
         return -1;
+    if (!name[0])
+        cap_hold++;     /* only finding the server (Windows' nslookup) */
+    else if (cap_on())
+        dns_wire(name, RR_A);
+    int rc = -3;        /* no server answered */
     for (int k = 0; k < n; k++) {
         *server = list[k];
         PingResult r;
         if (net_connect(d, list[k], P_UDP, 53, &r) != 0)
             continue;
-        return zone_lookup(name, ip) == 0 ? 0 : -2;
+        rc = zone_lookup(name, ip) == 0 ? 0 : -2;
+        break;
     }
-    return -3;      /* no server answered */
+    if (!name[0])
+        cap_hold--;
+    cap_payload_clear();
+    return rc;
 }
 
 /* a.b.c.d.in-addr.arpa -> the address */
@@ -887,44 +917,11 @@ static int arpa_ip(const char *name, uint32_t *ip)
     return 0;
 }
 
-/*
- * A DNS question from d: to `server`, or else d's own servers. The answer's
- * records in `ans`, a line each, "NAME\tTYPE\tVALUE" (an MX's value: "PREF
- * HOST"; names without their final dot); *nx: the name does not exist.
- * Returns 0 (answered), -1 (no server to ask), -3 (no server answered); *srv:
- * the server asked last.
- */
-int dns_query(Device *d, uint32_t server, const char *name, int type, Buf *ans, int *nx,
-              uint32_t *srv)
+/* the records that answer a question, a line each (see dns_query); *nx: no such name */
+static void dns_answer(const char *name, int type, Buf *ans, int *nx)
 {
     static const char *T[] = { "", "A", "AAAA", "CNAME", "MX", "NS", "PTR" };
-    uint32_t list[8];
-    int n = 0;
     *nx = 0;
-    *srv = 0;
-    if (server) {
-        list[n++] = server;
-    } else if (d->type == DEV_PC) {
-        uint32_t a;
-        if (d->dhcp && d->dhcp_dns)
-            list[n++] = d->dhcp_dns;
-        else if (d->pc_dns && ip_parse(d->pc_dns, &a) == 0)
-            list[n++] = a;
-    } else {
-        for (int k = 0; k < d->nname_server; k++)
-            list[n++] = d->name_server[k];
-    }
-    if (!n)
-        return -1;
-    int got = -1;
-    for (int k = 0; k < n && got < 0; k++) {
-        *srv = list[k];
-        PingResult r;
-        if (net_connect(d, list[k], P_UDP, 53, &r) == 0)
-            got = k;
-    }
-    if (got < 0)
-        return -3;
     if (!type)
         type = RR_A;
     uint32_t ip;
@@ -939,7 +936,7 @@ int dns_query(Device *d, uint32_t server, const char *name, int type, Buf *ans, 
             buf_adds(ans, line);
         } else
             *nx = 1;
-        return 0;
+        return;
     }
     const char *canon = canonical(name);
     int exists = zone_dev(name) || rec(name, RR_A, 0) || rec(name, RR_AAAA, 0) ||
@@ -948,7 +945,7 @@ int dns_query(Device *d, uint32_t server, const char *name, int type, Buf *ans, 
         snprintf(line, sizeof line, "%s\tCNAME\t%s\n", name, rec(name, RR_CNAME, 0)->value);
         buf_adds(ans, line);
         if (type == RR_CNAME)
-            return 0;
+            return;
     }
     if (type == RR_A && zone_a(canon, &ip) == 0) {
         char a[16];
@@ -976,6 +973,61 @@ int dns_query(Device *d, uint32_t server, const char *name, int type, Buf *ans, 
         }
     }
     *nx = !exists;
+}
+
+/* a question on the wire, for a capture: its query and the answer */
+static void dns_wire(const char *name, int type)
+{
+    Buf a = { 0 };
+    int nx;
+    dns_answer(name, type ? type : RR_A, &a, &nx);
+    cap_dns_payload(name, type ? type : RR_A, a.s, nx);
+    buf_free(&a);
+}
+
+/*
+ * A DNS question from d: to `server`, or else d's own servers. The answer's
+ * records in `ans`, a line each, "NAME\tTYPE\tVALUE" (an MX's value: "PREF
+ * HOST"; names without their final dot); *nx: the name does not exist.
+ * Returns 0 (answered), -1 (no server to ask), -3 (no server answered); *srv:
+ * the server asked last.
+ */
+int dns_query(Device *d, uint32_t server, const char *name, int type, Buf *ans, int *nx,
+              uint32_t *srv)
+{
+    uint32_t list[8];
+    int n = 0;
+    *nx = 0;
+    *srv = 0;
+    if (server) {
+        list[n++] = server;
+    } else if (d->type == DEV_PC) {
+        uint32_t a;
+        if (d->dhcp && d->dhcp_dns)
+            list[n++] = d->dhcp_dns;
+        else if (d->pc_dns && ip_parse(d->pc_dns, &a) == 0)
+            list[n++] = a;
+    } else {
+        for (int k = 0; k < d->nname_server; k++)
+            list[n++] = d->name_server[k];
+    }
+    if (!n)
+        return -1;
+    if (cap_on())
+        dns_wire(name, type);
+    int got = -1;
+    for (int k = 0; k < n && got < 0; k++) {
+        *srv = list[k];
+        PingResult r;
+        if (net_connect(d, list[k], P_UDP, 53, &r) == 0)
+            got = k;
+    }
+    if (got < 0) {
+        cap_payload_clear();
+        return -3;
+    }
+    dns_answer(name, type, ans, nx);
+    cap_payload_clear();
     return 0;
 }
 
@@ -1123,7 +1175,9 @@ void pc_nslookup(Session *s, int n, char **t)
             return;
         }
         PingResult r;
+        cap_hold++;         /* finding it: the question goes on the wire below */
         rc = net_connect(d, srv, P_UDP, 53, &r) == 0 ? 0 : -3;
+        cap_hold--;
     } else {
         uint32_t dummy;
         rc = dns_resolve(d, "", &dummy, &srv);
@@ -1148,6 +1202,24 @@ void pc_nslookup(Session *s, int n, char **t)
     outf(s, "Server:  %s\nAddress:  %s\n\n", sname, sv);
     uint32_t ip;
     char a[48];
+    if (cap_on()) {         /* the question, and AAAA after A when no type was asked */
+        static int sport = 50000;
+        char arpa[48];
+        const char *q = name;
+        int qt = type;
+        if (ip_parse(name, &ip) == 0) {
+            snprintf(arpa, sizeof arpa, "%u.%u.%u.%u.in-addr.arpa", ip & 255, (ip >> 8) & 255, (ip >> 16) & 255,
+                     ip >> 24);
+            q = arpa;
+            qt = RR_PTR;
+        }
+        for (int pass = 0; pass < (qt ? 1 : 2); pass++) {
+            dns_wire(q, qt ? qt : pass ? RR_AAAA : RR_A);
+            sport = sport >= 60000 ? 50000 : sport + 1;
+            net_udp_exchange(d, srv, sport, 53, capx.req, capx.req_len, capx.rep, capx.rep_len);
+        }
+        cap_payload_clear();
+    }
     /* an address: the PTR lookup Windows does for it */
     if (ip_parse(name, &ip) == 0 || ((type == RR_PTR || !type) && arpa_ip(name, &ip) == 0)) {
         char host[64];

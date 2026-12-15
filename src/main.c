@@ -30,7 +30,9 @@ static void usage(void)
 {
     fputs("usage: netsim start [LAB] | load LAB | console DEV | exec [-e] DEV [COMMANDS]\n"
           "              plug DEV PORT DEV PORT | unplug DEV PORT\n"
-          "              diagram [--watch] [--color] | status | reset | stop | serve\n",
+          "              diagram [--watch] [--color] | status | reset | stop | serve\n"
+          "              capture start DEV PORT [in|out|both] | stop [DEV PORT] | list | clear [DEV PORT]\n"
+          "              capture show [DEV PORT] [-V] [-x] [-c N] [-Y FILTER] | save FILE.pcap [DEV PORT]\n",
           stderr);
 }
 
@@ -112,6 +114,45 @@ static int request(const char *line, const char *body, int quiet_ok)
     } else {
         fputs(t, stdout);
     }
+    buf_free(&b);
+    return rc;
+}
+
+/* netsim capture ...: the server keeps the frames; a file to save is named from here */
+static int capture(int argc, char **argv)
+{
+    Buf l = {0};
+    buf_adds(&l, "CAPTURE");
+    for (int i = 0; i < argc; i++) {
+        if (i == 1 && !strcmp(argv[0], "save") && argv[1][0] != '/') {
+            char cwd[1024];
+            if (!getcwd(cwd, sizeof cwd)) {
+                perror("netsim: getcwd");
+                buf_free(&l);
+                return 1;
+            }
+            buf_printf(&l, " %s/%s", cwd, argv[1]);
+        } else
+            buf_printf(&l, " %s", argv[i]);
+    }
+    buf_adds(&l, "\n");
+    int fd = must_connect();
+    send_all(fd, l.s, l.len);
+    buf_free(&l);
+    shutdown(fd, SHUT_WR);
+    Buf b = {0};
+    char buf[4096];
+    ssize_t n;
+    while ((n = read(fd, buf, sizeof buf)) > 0)
+        buf_add(&b, buf, (size_t)n);
+    close(fd);
+    const char *t = b.s ? b.s : "";
+    int rc = 0;
+    if (!strncmp(t, "ERR ", 4)) {
+        fprintf(stderr, "netsim: %s", t + 4);
+        rc = 1;
+    } else
+        fputs(!strncmp(t, "OK ", 3) ? t + 3 : !strncmp(t, "OK\n", 3) ? t + 3 : t, stdout);
     buf_free(&b);
     return rc;
 }
@@ -358,6 +399,8 @@ int main(int argc, char **argv)
     }
     if (!strcmp(c, "path"))
         return request("PATH\n", NULL, 0);
+    if (!strcmp(c, "capture"))
+        return capture(argc - 2, argv + 2);
     if (!strcmp(c, "reset"))
         return request("RESET\n", NULL, 0);
     if (!strcmp(c, "stop")) {

@@ -3,6 +3,7 @@
  * ipconfig, ping, tracert, arp, and netsh to set an address.
  */
 #define _POSIX_C_SOURCE 200809L
+#include "capture.h"
 #include "cli.h"
 
 #include <ctype.h>
@@ -331,6 +332,92 @@ static void arp_a(Session *s)
 
 static void curl(Session *s, const char *url);
 
+/* what a capture sees of a page fetched: HTTP in the clear, or TLS's hello and then sealed records */
+static void web_wire(TcpConn *c, const char *host, int https, const char *server, int os)
+{
+    char req[300], rep[400];
+    if (!https) {
+        snprintf(req, sizeof req, "GET / HTTP/1.1\r\nHost: %s\r\nUser-Agent: curl/8.%d.0\r\nAccept: */*\r\n\r\n",
+                 host, os == OS_WINDOWS ? 4 : 5);
+        char body[80];
+        snprintf(body, sizeof body, "served by %s\n", server);
+        snprintf(rep, sizeof rep, "HTTP/1.1 200 OK\r\nServer: netsim\r\nContent-Type: text/html\r\n"
+                                  "Content-Length: %zu\r\n\r\n%s", strlen(body), body);
+        net_tcp_send(c, 0, TH_PSH | TH_ACK, req, (int)strlen(req));
+        net_tcp_send(c, 1, TH_PSH | TH_ACK, rep, (int)strlen(rep));
+        net_tcp_send(c, 0, TH_ACK, NULL, 0);
+        net_tcp_close(c);
+        return;
+    }
+    /* a Client Hello: TLS 1.2 on the outside, the name it wants in the clear (SNI) */
+    uint8_t h[400];
+    uint32_t ipx;
+    int named = ip_parse(host, &ipx) != 0;
+    size_t nl = named ? strlen(host) : 0;
+    if (nl > 200)
+        nl = 200;
+    int n = 0;
+    h[n++] = 0x16, h[n++] = 3, h[n++] = 1, n += 2;          /* record: handshake */
+    h[n++] = 1, n += 3;                                     /* client hello */
+    h[n++] = 3, h[n++] = 3;
+    for (int i = 0; i < 32; i++)
+        h[n++] = (uint8_t)(i * 37 + 11);                    /* random */
+    h[n++] = 0;                                             /* session id */
+    h[n++] = 0, h[n++] = 2, h[n++] = 0x13, h[n++] = 0x01;   /* TLS_AES_128_GCM_SHA256 */
+    h[n++] = 1, h[n++] = 0;                                 /* compression: none */
+    int ext = n;
+    n += 2;
+    if (named) {
+        h[n++] = 0, h[n++] = 0;                             /* server_name */
+        h[n++] = (uint8_t)((nl + 5) >> 8), h[n++] = (uint8_t)(nl + 5);
+        h[n++] = (uint8_t)((nl + 3) >> 8), h[n++] = (uint8_t)(nl + 3);
+        h[n++] = 0;
+        h[n++] = (uint8_t)(nl >> 8), h[n++] = (uint8_t)nl;
+        memcpy(h + n, host, nl);
+        n += (int)nl;
+    }
+    h[n++] = 0, h[n++] = 0x2b, h[n++] = 0, h[n++] = 3, h[n++] = 2, h[n++] = 3, h[n++] = 4;  /* supported: 1.3 */
+    h[n++] = 0, h[n++] = 0x0a, h[n++] = 0, h[n++] = 4, h[n++] = 0, h[n++] = 2, h[n++] = 0, h[n++] = 0x1d; /* x25519 */
+    h[n++] = 0, h[n++] = 0x33, h[n++] = 0, h[n++] = 38, h[n++] = 0, h[n++] = 36;            /* key_share */
+    h[n++] = 0, h[n++] = 0x1d, h[n++] = 0, h[n++] = 32;
+    for (int i = 0; i < 32; i++)
+        h[n++] = (uint8_t)(i * 91 + 5);
+    h[ext] = (uint8_t)((n - ext - 2) >> 8), h[ext + 1] = (uint8_t)(n - ext - 2);
+    h[3] = (uint8_t)((n - 5) >> 8), h[4] = (uint8_t)(n - 5);
+    h[6] = 0, h[7] = (uint8_t)((n - 9) >> 8), h[8] = (uint8_t)(n - 9);
+    net_tcp_send(c, 0, TH_PSH | TH_ACK, h, n);
+    /* Server Hello (TLS 1.3, its key share), Change Cipher Spec, then sealed records */
+    uint8_t sh[200];
+    int m = 0;
+    sh[m++] = 0x16, sh[m++] = 3, sh[m++] = 3, m += 2;
+    int hs = m;
+    sh[m++] = 2, m += 3;
+    sh[m++] = 3, sh[m++] = 3;
+    for (int i = 0; i < 32; i++)
+        sh[m++] = (uint8_t)(i * 53 + 17);
+    sh[m++] = 0;
+    sh[m++] = 0x13, sh[m++] = 0x01, sh[m++] = 0;
+    sh[m++] = 0, sh[m++] = 46;                              /* extensions */
+    sh[m++] = 0, sh[m++] = 0x2b, sh[m++] = 0, sh[m++] = 2, sh[m++] = 3, sh[m++] = 4;
+    sh[m++] = 0, sh[m++] = 0x33, sh[m++] = 0, sh[m++] = 36, sh[m++] = 0, sh[m++] = 0x1d, sh[m++] = 0, sh[m++] = 32;
+    for (int i = 0; i < 32; i++)
+        sh[m++] = (uint8_t)(i * 29 + 3);
+    sh[3] = (uint8_t)((m - 5) >> 8), sh[4] = (uint8_t)(m - 5);
+    sh[hs + 1] = 0, sh[hs + 2] = (uint8_t)((m - hs - 4) >> 8), sh[hs + 3] = (uint8_t)(m - hs - 4);
+    sh[m++] = 0x14, sh[m++] = 3, sh[m++] = 3, sh[m++] = 0, sh[m++] = 1, sh[m++] = 1;
+    sh[m++] = 0x17, sh[m++] = 3, sh[m++] = 3, sh[m++] = 0, sh[m++] = 40;
+    for (int i = 0; i < 40; i++)
+        sh[m++] = (uint8_t)(i * 211 + 101);
+    net_tcp_send(c, 1, TH_PSH | TH_ACK, sh, m);
+    uint8_t ad[120];
+    for (int i = 0; i < (int)sizeof ad; i++)
+        ad[i] = (uint8_t)(i * 151 + 7);
+    ad[0] = 0x17, ad[1] = 3, ad[2] = 3, ad[3] = 0, ad[4] = sizeof ad - 5;
+    net_tcp_send(c, 0, TH_PSH | TH_ACK, ad, sizeof ad);     /* the request: sealed */
+    net_tcp_send(c, 1, TH_PSH | TH_ACK, ad, sizeof ad);     /* the page: sealed */
+    net_tcp_close(c);
+}
+
 int pc_curl_cmd(Session *s, const char *url)
 {
     curl(s, url);
@@ -377,6 +464,8 @@ static void curl(Session *s, const char *url)
                 if (LAB.devs[i].ifs[k].ip_set && LAB.devs[i].ifs[k].ip == (r.from ? r.from : ip))
                     who = &LAB.devs[i];
         outf(s, "served by %s\n", who ? who->name : host);
+        if (cap_on())
+            web_wire(&net_last_conn, host, https, who ? who->name : host, s->dev->os);
     } else if (st == 1 || st == 2)
         outf(s, "curl: (7) Failed to connect to %s port %d after %d ms: Couldn't connect to server\n", host, port,
              st == 1 ? 3 : 15);

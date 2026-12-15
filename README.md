@@ -114,13 +114,19 @@ IOS's layouts. A command IOS has and netsim does not simulate says so.
   `ping` (`-c`), `traceroute` (UDP), `dig` (`+short`, `-x`, `@server`, a
   type), BIND's `nslookup`, `curl`, `ssh`, `scp`. Changes need `sudo`. They
   answer pings with TTL 64 (Windows: 128).
+- **Packet captures**: IOS-XE's Embedded Packet Capture (`monitor capture
+  NAME interface IF both|in|out`, `match any`, `start`, `stop`, `clear`,
+  `export flash:NAME.pcap`, `show monitor capture NAME buffer
+  brief|detailed|dump`), and the host's `netsim capture` on any port of any
+  device, a PC's `eth0` included (see below).
 
 Cables can be moved while a lab runs: `netsim unplug DEV PORT` and
 `netsim plug DEV PORT DEV PORT`.
 
 Not simulated: EIGRP, RIP, BGP, IPv6 access lists, DHCPv6, GLBP,
-wireless controllers (none is configured in the CCNA), TFTP and FTP copies,
-packet captures. OSPFv3 keeps one path per prefix
+wireless controllers (none is configured in the CCNA), TFTP and FTP copies.
+A capture does not see the protocols' own timers (OSPF hellos, HSRP, STP
+BPDUs, CDP) or IPv6. OSPFv3 keeps one path per prefix
 (no equal-cost pair), and VRRP has no object tracking. A switch with
 spanning tree off for a VLAN floods the BPDUs it gets, as real ones do, so
 the switches around it still see each other (and one that hears its own
@@ -168,6 +174,30 @@ file PC1 notes.txt                              # an empty file to start
 
 Every device is in the zone already, by its lab name and hostname (A from
 its first IPv4 address, AAAA from its first global IPv6 one, PTR back).
+
+## Captures
+
+```
+netsim capture start PC1 eth0          # or R1 Gi0/0, SW1 Gi0/1: any port (in|out|both)
+netsim exec PC1 "ping 10.2.2.100"
+netsim capture show                    # a line a frame, as tshark prints them
+netsim capture show -V -c 2            # every field (tshark -V)
+netsim capture show -x -Y "icmp"       # the bytes; -Y takes Wireshark's filters, last
+netsim capture save ping.pcap          # open it in Wireshark
+netsim capture list | stop | clear
+```
+
+A capture records each frame that crosses the port as the bytes a real one
+carries: ARP, IPv4 with each hop's TTL, ICMP (echo, unreachable, time
+exceeded), UDP (DHCP's Discover/Offer/Request/ACK and a relay's unicast
+legs, DNS questions and answers, syslog messages) and TCP (the handshake, a
+refusal's reset, HTTP, TLS's hellos, Telnet's login in the clear and SSH's
+key exchange and sealed packets), with 802.1Q tags on trunks. A router that
+has to ARP for the next hop drops the packet that was waiting, as IOS does,
+and the capture shows it. Filters: `arp`, `icmp`, `udp`, `tcp`, `dns`,
+`dhcp`, `http`, `telnet`, `ssh`, `tls`, `syslog`, `vlan`, `ip.addr==`,
+`ip.src==`, `ip.dst==`, `tcp.port==`, `udp.port==`, `vlan.id==`, `ip.ttl==`,
+`icmp.type==`, `arp.opcode==`, joined with `&&`, `||`, `!`.
 
 ## Build
 

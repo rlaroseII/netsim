@@ -8,6 +8,7 @@
  * Changing anything needs sudo, as it does there (no password is asked).
  */
 #define _POSIX_C_SOURCE 200809L
+#include "capture.h"
 #include "cli.h"
 
 #include <ctype.h>
@@ -352,6 +353,7 @@ static void unix_ping(Session *s, char **t, int n)
         int seq = mac ? i : i + 1;
         PingResult r;
         memset(&r, 0, sizeof r);
+        net_echo_seq = seq ? seq : 0x10000;    /* (macOS's first is 0) */
         net_ping(d, ip, 0, &r);
         if (r.ok) {
             outf(s, "64 bytes from %s: icmp_seq=%d ttl=%d time=0.%03d ms\n", ipb, seq, r.ttl,
@@ -500,14 +502,15 @@ static void dig(Session *s, char **t, int n)
     if (brief) {
         for (const char *p = ans.s ? ans.s : ""; *p; ) {
             size_t l = strcspn(p, "\n");
-            const char *v = p;
-            for (int tab = 0; tab < 2; tab++)
-                v = memchr(v, '\t', (size_t)(p + l - v)) + 1;
-            char ty[8] = "";
-            sscanf(memchr(p, '\t', l) + 1, "%7[^\t]", ty);
-            int dot = strcmp(ty, "A") && strcmp(ty, "AAAA");
-            outf(s, "%.*s%s\n", (int)(p + l - v), v, dot ? "." : "");
+            char line[600], *ty, *v;
+            snprintf(line, sizeof line, "%.*s", (int)l, p);
             p += l + (p[l] == '\n');
+            if (!(ty = strchr(line, '\t')) || !(v = strchr(ty + 1, '\t')))
+                continue;
+            *ty++ = '\0';
+            *v++ = '\0';
+            int dot = strcmp(ty, "A") && strcmp(ty, "AAAA");
+            outf(s, "%s%s\n", v, dot ? "." : "");
         }
         buf_free(&ans);
         return;

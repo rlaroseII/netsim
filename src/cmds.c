@@ -3,6 +3,7 @@
  * Messages are IOS's own, word for word, where IOS has one.
  */
 #define _POSIX_C_SOURCE 200809L
+#include "capture.h"
 #include "cli.h"
 
 #include <ctype.h>
@@ -1600,6 +1601,22 @@ const Cmd CMDS[] = {
     { EXEC, 0, "show cdp neighbors detail", "Show running system information|CDP information|CDP neighbor entries|Show detailed information", sh_cdp, 0 },
     { EXEC, 0, "show clock", "Show running system information|Display the system clock", sh_clock_tz, 0 },
     { EXEC, 0, "show logging", "Show running system information|Show the contents of logging buffers", sh_logging, 0 },
+    { PRIV, 0, "show monitor capture", "Show running system information|Monitoring information|Packet capture", sh_moncap, 0 },
+    { PRIV, 0, "show monitor capture WORD", "Show running system information|Monitoring information|Packet capture|Name of the capture point", sh_moncap, 0 },
+    { PRIV, 0, "show monitor capture WORD buffer", "Show running system information|Monitoring information|Packet capture|Name of the capture point|Buffer contents", sh_moncap, 0 },
+    { PRIV, 0, "show monitor capture WORD buffer brief", "Show running system information|Monitoring information|Packet capture|Name of the capture point|Buffer contents|A line a packet", sh_moncap, 0 },
+    { PRIV, 0, "show monitor capture WORD buffer detailed", "Show running system information|Monitoring information|Packet capture|Name of the capture point|Buffer contents|Every field of every packet", sh_moncap, 0 },
+    { PRIV, 0, "show monitor capture WORD buffer dump", "Show running system information|Monitoring information|Packet capture|Name of the capture point|Buffer contents|The bytes, in hex", sh_moncap, 0 },
+    { PRIV, 0, "monitor capture WORD interface IF both", "Monitoring|Packet capture|Name of the capture point|Capture on an interface|Interface|Both directions", c_moncap, 0 },
+    { PRIV, 0, "monitor capture WORD interface IF in", "Monitoring|Packet capture|Name of the capture point|Capture on an interface|Interface|Inbound", c_moncap, 0 },
+    { PRIV, 0, "monitor capture WORD interface IF out", "Monitoring|Packet capture|Name of the capture point|Capture on an interface|Interface|Outbound", c_moncap, 0 },
+    { PRIV, 0, "monitor capture WORD match any", "Monitoring|Packet capture|Name of the capture point|What to capture|All packets", c_moncap, 0 },
+    { PRIV, 0, "monitor capture WORD match ipv4 any any", "Monitoring|Packet capture|Name of the capture point|What to capture|IPv4 packets|Any source|Any destination", c_moncap, 0 },
+    { PRIV, 0, "monitor capture WORD start", "Monitoring|Packet capture|Name of the capture point|Start capturing", c_moncap, 0 },
+    { PRIV, 0, "monitor capture WORD stop", "Monitoring|Packet capture|Name of the capture point|Stop capturing", c_moncap, 0 },
+    { PRIV, 0, "monitor capture WORD clear", "Monitoring|Packet capture|Name of the capture point|Empty the buffer", c_moncap, 0 },
+    { PRIV, 0, "monitor capture WORD export WORD", "Monitoring|Packet capture|Name of the capture point|Save the buffer as a pcap file|flash:NAME.pcap", c_moncap, 0 },
+    { PRIV, 0, "no monitor capture WORD", "Negate a command or set its defaults|Monitoring|Packet capture|Name of the capture point", c_moncap_no, 0 },
     { EXEC, 0, "show ntp associations", "Show running system information|Network time protocol|NTP associations", sh_ntp_assoc, 0 },
     { EXEC, 0, "show ntp status", "Show running system information|Network time protocol|NTP status", sh_ntp_status, 0 },
     { EXEC, 0, "show snmp", "Show running system information|snmp statistics", sh_snmp, 0 },

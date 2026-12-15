@@ -12,6 +12,7 @@
  * counts only with aaa authorization exec.
  */
 #define _POSIX_C_SOURCE 200809L
+#include "capture.h"
 #include "cli.h"
 #include <stdlib.h>
 #include <string.h>
@@ -525,7 +526,9 @@ int sh_aaa_servers(Session *s, char **v, int n, int neg)
         char ip[16];
         ip_str(x->ip, ip);
         PingResult r;
+        cap_hold++;         /* a check for the show, not traffic */
         int up = x->ip && net_connect(d, x->ip, x->radius ? P_UDP : P_TCP, x->auth_port, &r) == 0;
+        cap_hold--;
         outf(s, "\n%s: id %d, priority %d, host %s, auth-port %d, acct-port %d%s%s\n", x->radius ? "RADIUS" : "TACACS+",
              k + 1, k + 1, ip, x->auth_port, x->acct_port, x->name[0] ? ", hostname " : "", x->name);
         outf(s, "     State: current %s, duration 0s, previous duration 0s\n", up ? "UP" : "DEAD");

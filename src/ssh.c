@@ -5,6 +5,7 @@
  * show ip ssh, show users.
  */
 #define _POSIX_C_SOURCE 200809L
+#include "capture.h"
 #include "cli.h"
 
 #include <stdlib.h>
@@ -326,6 +327,113 @@ static uint32_t source_toward(Device *d, uint32_t dst)
 }
 
 /* into the device: the session is now on it */
+/* what crosses the wire during a login, for a capture: Telnet's text, SSH's (encrypted) packets */
+static void wire(Session *s, int from_server, const char *text)
+{
+    if (s->conn.open && cap_on())
+        net_tcp_send(&s->conn, from_server, TH_PSH | TH_ACK, text, (int)strlen(text));
+}
+
+static uint32_t noise_x = 0x9e3779b9;
+
+static void noise(uint8_t *b, int n)
+{
+    for (int i = 0; i < n; i++) {
+        noise_x ^= noise_x << 13, noise_x ^= noise_x >> 17, noise_x ^= noise_x << 5;
+        b[i] = (uint8_t)noise_x;
+    }
+}
+
+/* after the keys: nothing a capture can read, not even the length */
+static void wire_sealed(Session *s, int from_server, int len)
+{
+    if (!s->conn.open || !cap_on())
+        return;
+    uint8_t b[256];
+    noise(b, len);
+    b[0] |= 0x80;           /* (an encrypted length, never a believable one) */
+    net_tcp_send(&s->conn, from_server, TH_PSH | TH_ACK, b, len);
+}
+
+/* an SSH binary packet before the keys: length, padding length, the message, padding */
+static int ssh_pkt(uint8_t *b, const uint8_t *msg, int mlen)
+{
+    int pad = 8 - (5 + mlen) % 8;
+    if (pad < 4)
+        pad += 8;
+    uint32_t len = (uint32_t)(1 + mlen + pad);
+    b[0] = (uint8_t)(len >> 24), b[1] = (uint8_t)(len >> 16), b[2] = (uint8_t)(len >> 8), b[3] = (uint8_t)len;
+    b[4] = (uint8_t)pad;
+    memcpy(b + 5, msg, (size_t)mlen);
+    memset(b + 5 + mlen, 0, (size_t)pad);
+    return 5 + mlen + pad;
+}
+
+static int put_str(uint8_t *b, const void *s, int n)
+{
+    b[0] = (uint8_t)(n >> 24), b[1] = (uint8_t)(n >> 16), b[2] = (uint8_t)(n >> 8), b[3] = (uint8_t)n;
+    memcpy(b + 4, s, (size_t)n);
+    return 4 + n;
+}
+
+/* the key exchange: each side's algorithms (in the clear), curve25519, then New Keys */
+static void wire_kex(Session *s)
+{
+    if (!s->conn.open || !cap_on())
+        return;
+    static const char *L[10] = { "curve25519-sha256", "rsa-sha2-256", "aes128-ctr", "aes128-ctr", "hmac-sha2-256",
+                                 "hmac-sha2-256", "none", "none", "", "" };
+    uint8_t m[900], p[1000];
+    for (int side = 0; side < 2; side++) {
+        int n = 0;
+        m[n++] = 20;                        /* SSH_MSG_KEXINIT */
+        noise(m + n, 16);
+        n += 16;
+        for (int k = 0; k < 10; k++)
+            n += put_str(m + n, L[k], (int)strlen(L[k]));
+        m[n++] = 0;
+        memset(m + n, 0, 4);
+        n += 4;
+        net_tcp_send(&s->conn, side, TH_PSH | TH_ACK, p, ssh_pkt(p, m, n));
+    }
+    uint8_t q[32];
+    int n = 0;
+    m[n++] = 30;                            /* SSH_MSG_KEX_ECDH_INIT */
+    noise(q, 32);
+    n += put_str(m + n, q, 32);
+    net_tcp_send(&s->conn, 0, TH_PSH | TH_ACK, p, ssh_pkt(p, m, n));
+    n = 0;
+    m[n++] = 31;                            /* SSH_MSG_KEX_ECDH_REPLY: host key, Q_S, signature */
+    uint8_t key[300], mod[257], sig[300], blob[256];
+    int kn = put_str(key, "ssh-rsa", 7);
+    kn += put_str(key + kn, (const uint8_t[]){ 1, 0, 1 }, 3);    /* e = 65537 */
+    mod[0] = 0;
+    noise(mod + 1, 256);
+    mod[1] |= 0x80;
+    kn += put_str(key + kn, mod, 257);                          /* n: 2048 bits */
+    n += put_str(m + n, key, kn);
+    noise(q, 32);
+    n += put_str(m + n, q, 32);
+    int sn = put_str(sig, "rsa-sha2-256", 12);
+    noise(blob, sizeof blob);
+    sn += put_str(sig + sn, blob, sizeof blob);
+    n += put_str(m + n, sig, sn);
+    int len = ssh_pkt(p, m, n);
+    uint8_t nk = 21;                        /* SSH_MSG_NEWKEYS, in the same segment */
+    len += ssh_pkt(p + len, &nk, 1);
+    net_tcp_send(&s->conn, 1, TH_PSH | TH_ACK, p, len);
+    net_tcp_send(&s->conn, 0, TH_PSH | TH_ACK, p, ssh_pkt(p, &nk, 1));
+}
+
+static void wire_prompt(Session *s, const char *before)
+{
+    if (!s->conn.open || !cap_on())
+        return;
+    char t[300];        /* after enter(): the device it is now on, in the mode it is in */
+    snprintf(t, sizeof t, "%s%s%s", before, s->dev->hostname, s->mode == M_PRIV ? "#" : ">");
+    wire(s, 1, t);
+}
+
 static void enter(Session *s)
 {
     Device *r = s->rdev;
@@ -354,6 +462,9 @@ void remote_end(Session *s, const char *why)
 {
     if (!s->depth)
         return;
+    if (s->conn.open && cap_on())
+        net_tcp_close(&s->conn);
+    s->conn.open = 0;
     vty_drop(s, s->dev);
     s->depth--;
     uint32_t to = s->hop[s->depth].to;
@@ -414,6 +525,14 @@ static void connect_to(Session *s, uint32_t ip, int ssh, const char *user)
         out(s, "\n(netsim: connected; this host's own login is not simulated)\n");
         return;
     }
+    s->conn = net_last_conn;
+    if (ssh) {              /* the versions in the clear, then the key exchange */
+        wire(s, 1, "SSH-2.0-Cisco-1.25\r\n");
+        wire(s, 0, pc ? "SSH-2.0-OpenSSH_9.6\r\n" : "SSH-2.0-Cisco-1.25\r\n");
+        wire_kex(s);
+        wire_sealed(s, 0, 52);      /* asking for the user-auth service, sealed already */
+        wire_sealed(s, 1, 52);
+    }
     s->rdev = rd;
     s->pending_to = ip;
     s->pending_from = from;
@@ -458,6 +577,12 @@ static void connect_to(Session *s, uint32_t ip, int ssh, const char *user)
         return;
     }
     out(s, "\n\nUser Access Verification\n\n");
+    if (s->conn.open && cap_on()) {
+        char t[600];
+        snprintf(t, sizeof t, "%s%s\r\n\r\nUser Access Verification\r\n\r\n%s", rd->banner_motd ? rd->banner_motd : "",
+                 rd->banner_motd ? "\r\n" : "", login == 2 ? "Username: " : "Password: ");
+        wire(s, 1, t);
+    }
     if (login == 2)
         ask(s, ASK_VTY_USER, "Username: ");
     else
@@ -472,17 +597,27 @@ void remote_answer(Session *s, int what, const char *a)
     char ips[16];
     ip_str(s->pending_to, ips);
     switch (what) {
-    case ASK_VTY_USER:
+    case ASK_VTY_USER: {
         snprintf(s->user, sizeof s->user, "%s", a);
+        char t[300];
+        snprintf(t, sizeof t, "%s\r\n", a);
+        wire(s, 0, t);
+        wire(s, 1, "Password: ");
         ask(s, ASK_VTY_PASS, "Password: ");
         return;
+    }
     case ASK_VTY_PASS: {
+        char t[300];
+        snprintf(t, sizeof t, "%s\r\n", a);      /* Telnet: the password, as typed */
+        wire(s, 0, t);
         int ok = check_pw(s, rd, a);
         if (ok) {
             out(s, "\n");
             enter(s);
+            wire_prompt(s, "\r\n");
             return;
         }
+        wire(s, 1, dev_login(rd) == 2 ? "% Login invalid\r\n\r\nUsername: " : "Password: ");
         login_failed(rd, s->user, s->pending_from, s->pending_ssh ? 22 : 23);
         if (login_blocked(rd)) {
             s->rdev = NULL;
@@ -503,7 +638,9 @@ void remote_answer(Session *s, int what, const char *a)
         return;
     }
     case ASK_SSH_PASS: {
+        wire_sealed(s, 0, 84);      /* the password, inside SSH's encryption */
         int ok = check_pw(s, rd, a);
+        wire_sealed(s, 1, ok ? 28 : 44);
         if (!ok) {
             login_failed(rd, s->user, s->pending_from, 22);
             if (login_blocked(rd)) {

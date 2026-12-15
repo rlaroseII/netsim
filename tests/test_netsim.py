@@ -2276,6 +2276,149 @@ class Clients(unittest.TestCase):
 
 
 
+class Captures(unittest.TestCase):
+    """Packet captures: what crosses a port, as Wireshark shows it."""
+
+    def setUp(self):
+        lab(OS_LAB)
+        ns('capture', 'clear')
+
+    def test_ping_arp_ttl(self):
+        self.assertIn('capturing on LIN1 eth0', ns('capture', 'start', 'LIN1', 'eth0'))
+        ex('LIN1', 'ping -c 1 192.168.1.1')
+        out = ns('capture', 'show')
+        self.assertRegex(out, r'1 +[\d.]+ 00:50:79:64:00:01 → Broadcast +ARP +60 Who has 192\.168\.1\.1\? Tell 192\.168\.1\.100')
+        self.assertIn('ARP       60 192.168.1.1 is at 00:1e:13:60:00:02', out)
+        self.assertIn('Echo (ping) request  id=0x2f41, seq=1/256, ttl=64', out)
+        self.assertIn('Echo (ping) reply    id=0x2f41, seq=1/256, ttl=255 (request in 3)', out)
+        out = ns('capture', 'show', '-V', '-c', '1', '-Y', 'icmp')
+        self.assertIn('Time to Live: 64', out)
+        self.assertIn('Protocol: ICMP (1)', out)
+        self.assertIn('Type: 8 (Echo (ping) request)', out)
+        self.assertNotIn('→', out)                 # -V: the fields, not the summary line
+        self.assertIn('0000  00 1e 13 60 00 02 00 50  79 64 00 01 08 00 45 00   ...`...Pyd....E.', ns('capture', 'show', '-x', '-Y', 'icmp'))
+
+    def test_router_drops_while_it_arps(self):
+        ns('capture', 'start', 'R2', 'Gi0/0')
+        ns('capture', 'start', 'R2', 'Gi0/1')
+        ex('WIN1', 'ping -n 2 10.2.2.100')
+        out = ns('capture', 'show', 'R2', 'Gi0/0')
+        self.assertIn('Who has 10.0.12.2? Tell 10.0.12.1', out)    # R1 asks; the echo waiting is lost
+        self.assertIn('ttl=127', out)                               # 128, less R1
+        self.assertIn('Who has 10.2.2.100? Tell 10.2.2.1', ns('capture', 'show', 'R2', 'Gi0/1', '-Y', 'arp'))
+
+    def test_dhcp_dns_http(self):
+        ns('capture', 'start', 'LIN1', 'eth0')
+        ex('LIN1', 'sudo dhclient eth0', 'dig www.example.com', 'nslookup nope.example.com', 'curl http://web.example.com/')
+        out = ns('capture', 'show')
+        for t in ('Discover', 'Offer', 'Request', 'ACK'):
+            self.assertRegex(out, r'DHCP +342 DHCP %s - Transaction ID 0x[0-9a-f]{8}' % t)
+        self.assertIn('0.0.0.0 → 255.255.255.255', out)
+        self.assertIn('Standard query response', out)
+        self.assertIn('A www.example.com CNAME web.example.com A 10.2.2.100', out)
+        self.assertIn('No such name A nope.example.com', out)
+        self.assertIn('[SYN] Seq=0 Win=64240 Len=0 MSS=1460', out)
+        self.assertIn('[SYN, ACK] Seq=0 Ack=1', out)
+        self.assertIn('GET / HTTP/1.1', out)
+        self.assertIn('HTTP/1.1 200 OK', out)
+        out = ns('capture', 'show', '-V', '-Y', 'dhcp')
+        self.assertIn('Option: (53) DHCP Message Type (Offer)', out)
+        self.assertIn('Option: (3) Router\n        Router: 192.168.1.1', out)
+        self.assertIn('Option: (6) Domain Name Server\n        Domain Name Server: 10.2.2.100', out)
+        self.assertNotIn('Ack=', ns('capture', 'show', '-Y', 'dns'))
+
+    def test_refused_and_unreachable(self):
+        ns('capture', 'start', 'MAC1', 'eth0')
+        ex('MAC1', 'curl https://10.2.2.100/', 'ping -c 1 10.9.9.9', 'traceroute 10.2.2.100')
+        out = ns('capture', 'show')
+        self.assertIn('[RST, ACK]', out)
+        self.assertIn('Destination unreachable (Host unreachable)', out)
+        self.assertIn('Time-to-live exceeded (Time to live exceeded in transit)', out)
+        self.assertIn('Destination unreachable (Port unreachable)', out)
+
+    def test_telnet_shows_the_password_ssh_does_not(self):
+        ex('R2', 'conf t', 'username admin privilege 15 secret Cisco123', 'ip domain-name example.com',
+           'crypto key generate rsa modulus 2048', 'line vty 0 4', 'login local', 'transport input telnet ssh', 'end')
+        ns('capture', 'start', 'LIN1', 'eth0')
+        ex('LIN1', 'telnet 10.0.12.2', 'admin', 'Cisco123', 'exit')
+        ex('LIN1', 'ssh -l admin 10.0.12.2', 'Cisco123', 'exit')
+        out = ns('capture', 'show', '-V', '-Y', 'telnet')
+        self.assertIn('User Access Verification', out)
+        self.assertIn('Cisco123\\r\\n', out)
+        out = ns('capture', 'show', '-Y', 'ssh')
+        self.assertIn('Server: Protocol (SSH-2.0-Cisco-1.25)', out)
+        self.assertIn('Client: Key Exchange Init', out)
+        self.assertIn('Client: Encrypted packet (len=84)', out)
+        self.assertNotIn('Cisco123', ns('capture', 'show', '-x', '-Y', 'ssh'))
+
+    def test_save_pcap(self):
+        ns('capture', 'start', 'WIN1', 'eth0')
+        ex('WIN1', 'ping -n 2 192.168.1.1')
+        path = os.path.join(TMP, 'w.pcap')
+        shown = len(ns('capture', 'show').splitlines())
+        self.assertIn('%d frames from WIN1 eth0 in' % shown, ns('capture', 'save', path))
+        with open(path, 'rb') as f:
+            b = f.read()
+        self.assertEqual(b[:4], bytes([0xd4, 0xc3, 0xb2, 0xa1]))
+        self.assertEqual(b[20], 1)                  # Ethernet
+        n, at = 0, 24
+        while at < len(b):
+            at += 16 + int.from_bytes(b[at + 8:at + 12], 'little')
+            n += 1
+        self.assertEqual((n, at), (shown, len(b)))
+
+    def test_filters(self):
+        ns('capture', 'start', 'LIN1', 'eth0')
+        ex('LIN1', 'ping -c 1 10.2.2.100', 'dig web.example.com')
+        self.assertNotIn('DNS', ns('capture', 'show', '-Y', 'icmp'))
+        self.assertNotIn('ICMP', ns('capture', 'show', '-Y', 'udp.port==53'))
+        self.assertNotIn('ARP', ns('capture', 'show', '-Y', '!arp'))
+        self.assertIn('ARP', ns('capture', 'show', '-Y', 'arp || dns'))
+        self.assertIn('no frames match', ns('capture', 'show', '-Y', 'ip.addr==1.2.3.4 && icmp'))
+        self.assertIn('is not a filter netsim knows', ns('capture', 'show', '-Y', 'bogus'))
+        self.assertIn('has no port', ns('capture', 'start', 'LIN1', 'Gi0/9'))
+
+    def test_ios_monitor_capture(self):
+        out = ex('R1', 'monitor capture CAP interface g0/1 both', 'monitor capture CAP start')
+        self.assertIn('has no filter', out)
+        out = ex('R1', 'monitor capture CAP match any', 'monitor capture CAP start')
+        self.assertIn('Started capture point : CAP', out)
+        ex('WIN1', 'ping -n 1 192.168.1.1')
+        out = ex('R1', 'monitor capture CAP stop', 'show monitor capture CAP buffer brief')
+        self.assertIn('Stopped capture point : CAP', out)
+        self.assertRegex(out, r'192\.168\.1\.10 +-> +192\.168\.1\.1 +0  BE   ICMP')
+        self.assertIn('Status : Inactive', ex('R1', 'show monitor capture CAP'))
+        self.assertIn('Time to Live: 255', ex('R1', 'show monitor capture CAP buffer detailed'))
+        self.assertIn('Exported Successfully', ex('R1', 'monitor capture CAP export flash:cap.pcap'))
+        self.assertIn('cap.pcap', ex('R1', 'dir flash:'))
+        ex('R1', 'no monitor capture CAP')
+        self.assertIn('does not exist', ex('R1', 'show monitor capture CAP'))
+
+    def test_quiet_checks(self):
+        ex('R1', 'conf t', 'ntp server 10.2.2.100', 'end')
+        ns('capture', 'start', 'R1', 'Gi0/0')
+        ex('R1', 'show ntp associations', 'show ntp status')
+        self.assertIn('no frames captured yet', ns('capture', 'show'))
+
+
+class CaptureTrunk(unittest.TestCase):
+
+    def test_router_on_a_stick(self):
+        lab(ROAS)
+        ex('R1', 'conf t', 'int g0/0', 'no shut', 'int g0/0.10', 'encapsulation dot1q 10',
+           'ip address 192.168.10.1 255.255.255.0', 'int g0/0.20', 'encapsulation dot1q 20',
+           'ip address 192.168.20.1 255.255.255.0', 'end')
+        ex('SW1', 'conf t', 'int g0/1', 'switchport mode trunk', 'end')
+        ns('capture', 'start', 'SW1', 'Gi0/1')
+        ex('PC1', 'ping -n 2 192.168.20.10')
+        self.assertIn('ttl=127', ns('capture', 'show', '-Y', 'vlan.id==20 && icmp'))
+        self.assertIn('ttl=128', ns('capture', 'show', '-Y', 'vlan.id==10 && icmp'))
+        self.assertIn('802.1Q Virtual LAN, PRI: 0, DEI: 0, ID: 20', ns('capture', 'show', '-V', '-Y', 'vlan.id==20'))
+        ns('capture', 'start', 'PC1', 'eth0')
+        self.assertNotIn('802.1Q', ns('capture', 'show', '-V') or '')
+        ns('capture', 'clear')
+
+
 class Diagram(unittest.TestCase):
 
     def test_draws(self):
