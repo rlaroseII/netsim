@@ -81,7 +81,7 @@ static int ios_error(const char *t)
 {
     static const char *marks[] = { "% Invalid input", "% Incomplete command", "% Ambiguous command",
                                    "% Unknown command", "% Unrecognized", "is not recognized as an internal",
-                                   NULL };
+                                   ": command not found", "zsh: command not found", NULL };
     for (int i = 0; marks[i]; i++)
         if (strstr(t, marks[i]))
             return 1;

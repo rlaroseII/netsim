@@ -1570,6 +1570,8 @@ void cap_host(const char *args, Buf *o)
             return;
         }
         int i = if_find(d, a[2]);
+        if (i < 0 && d->type == DEV_PC && (!strcasecmp(a[2], "en0") || !strncasecmp(a[2], "Ethernet", 8)))
+            i = 0;              /* what macOS and Windows call the PC's one port */
         if (i < 0 || (d->ifs[i].kind != IF_PHYS && d->ifs[i].kind != IF_NIC)) {
             buf_printf(o, "ERR %s has no port %s (a capture watches a port: %s)\n", d->name, a[2],
                        d->type == DEV_PC ? "eth0" : "Gi0/1, Fa0/1, ...");
