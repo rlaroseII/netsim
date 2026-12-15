@@ -574,6 +574,9 @@ static const char *mode_suffix(const Session *s)
     case M_VLAN: return "(config-vlan)#";
     case M_ROUTER: return "(config-router)#";
     case M_ROUTER6: return "(config-rtr)#";
+    case M_RAGUARD: return "(config-ra-guard)#";
+    case M_TACSRV: return "(config-server-tacacs)#";
+    case M_RADSRV: return "(config-radius-server)#";
     case M_ACL_STD: return "(config-std-nacl)#";
     case M_ACL_EXT: return "(config-ext-nacl)#";
     case M_DHCP: return "(dhcp-config)#";
@@ -1041,7 +1044,8 @@ static void redraw_tail(Session *s, int extra_blank)
 
 static int quiet_ask(int a)
 {
-    return a == ASK_PASSWORD_ENABLE || a == ASK_PASSWORD_LOGIN || a == ASK_VTY_PASS || a == ASK_SSH_PASS;
+    return a == ASK_PASSWORD_ENABLE || a == ASK_PASSWORD_LOGIN || a == ASK_VTY_PASS || a == ASK_SSH_PASS ||
+           a == ASK_XF_PASS || a == ASK_XF_PCPASS;
 }
 
 void cli_answer(Session *s, const char *answer);    /* cmds.c */

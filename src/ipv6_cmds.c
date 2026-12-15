@@ -218,6 +218,8 @@ void v6_if_text(Buf *b, const Device *d, int i)
     }
     if (f->v6_enable)
         buf_adds(b, " ipv6 enable\n");
+    if (f->ra_pref)
+        buf_printf(b, " ipv6 nd router-preference %s\n", f->ra_pref > 0 ? "High" : "Low");
 }
 
 void v6_route_text(Buf *b, const Device *d)

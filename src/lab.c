@@ -137,6 +137,12 @@ void dev_reset_config(Device *d)
         f->ip_dhcp = 0;
         f->errdis[0] = '\0';
         f->stp_portfast = f->stp_bpduguard = f->stp_cost = 0;
+        f->stp_guard = f->stp_bpdufilter = 0;
+        f->storm_bc = f->storm_action = f->storm_blocking = 0;
+        f->raguard[0] = '\0';
+        f->ra_pref = 0;
+        memset(f->vrrp, 0, sizeof f->vrrp);
+        f->ospf6_pid = f->ospf6_cost = f->ospf6_prio = f->ospf6_prio_set = 0;
         f->stp_prio = 128;
         f->chan = f->chan_mode = 0;
         f->psec = f->psec_sticky = f->npsec = f->psec_count = 0;
@@ -188,6 +194,12 @@ void dev_reset_config(Device *d)
     nat_free_all(d);
     dhcp_free_all(d);
     d->stp_rapid = d->stp_portfast_default = d->stp_bpduguard_default = 0;
+    d->stp_loopguard_default = 0;
+    memset(d->stp_off, 0, sizeof d->stp_off);
+    d->nragp = 0;
+    d->scp_server = 0;
+    memset(&d->ospf6, 0, sizeof d->ospf6);
+    aaa_reset(d);
     memset(d->stp_vprio, 0, sizeof d->stp_vprio);
     d->ssh_keys = 0;
     d->ssh_ver = 0;
@@ -297,12 +309,17 @@ void lab_free(void)
         free(d->arp);
         free(d->macs);
         free(d->pc_dns);
+        files_free(d);
+        free(d->aaa_acct);
         free(d->con.password);
         free(d->vty.password);
     }
     free(LAB.devs);
     free(LAB.name);
     free(LAB.file);
+    free(LAB.recs);
+    LAB.recs = NULL;
+    LAB.nrec = 0;
     free(LAB.last_path);
     memset(&LAB, 0, sizeof LAB);
 }
@@ -463,7 +480,8 @@ int lab_load(const char *path, char *err, size_t errlen)
                             { "http", 6, 80, 0, 0 }, { "https", 6, 443, 0, 0 }, { "dns", 17, 53, 6, 53 },
                             { "ftp", 6, 21, 0, 0 }, { "ssh", 6, 22, 0, 0 }, { "telnet", 6, 23, 0, 0 },
                             { "tftp", 17, 69, 0, 0 }, { "syslog", 17, 514, 0, 0 }, { "ntp", 17, 123, 0, 0 },
-                            { "smtp", 6, 25, 0, 0 } };
+                            { "smtp", 6, 25, 0, 0 }, { "tacacs", 6, 49, 0, 0 },
+                            { "radius", 17, 1812, 17, 1813 }, { "scp", 6, 22, 0, 0 }, { "sftp", 6, 22, 0, 0 } };
                         int done = 0;
                         for (size_t z = 0; z < sizeof S / sizeof *S; z++)
                             if (!strcmp(w, S[z].n) && d->nsvc < 15) {
@@ -483,8 +501,8 @@ int lab_load(const char *path, char *err, size_t errlen)
                             done = 1;
                         }
                         if (!done) {
-                            rc = fail(err, errlen, ln, "a service is http, https, dns, ftp, ssh, telnet, tftp, "
-                                      "syslog, ntp, smtp, or tcp/N or udp/N", w);
+                            rc = fail(err, errlen, ln, "a service is http, https, dns, ftp, ssh, scp, sftp, telnet, tftp, "
+                                      "syslog, ntp, smtp, tacacs, radius, or tcp/N or udp/N", w);
                             break;
                         }
                     }
@@ -526,6 +544,64 @@ int lab_load(const char *path, char *err, size_t errlen)
                     break;
                 }
             }
+        } else if (!strcmp(tok[0], "aaa") && nt >= 4) {
+            /* aaa SERVER key KEY | aaa SERVER user NAME PASSWORD [PRIV] */
+            Device *d = dev_find(tok[1]);
+            if (!d || d->type != DEV_PC) {
+                rc = fail(err, errlen, ln, "aaa lines are for a pc that serves tacacs or radius", tok[1]);
+                break;
+            }
+            if (!strcmp(tok[2], "key") && nt == 4)
+                snprintf(d->srv_key, sizeof d->srv_key, "%s", tok[3]);
+            else if (!strcmp(tok[2], "user") && (nt == 5 || nt == 6) && d->nsrv_users < 8) {
+                int u = d->nsrv_users++;
+                snprintf(d->srv_users[u].name, sizeof d->srv_users[u].name, "%s", tok[3]);
+                snprintf(d->srv_users[u].pw, sizeof d->srv_users[u].pw, "%s", tok[4]);
+                d->srv_users[u].priv = nt == 6 ? atoi(tok[5]) : 1;
+            } else {
+                rc = fail(err, errlen, ln, "aaa SERVER key KEY, or aaa SERVER user NAME PASSWORD [PRIVILEGE]", tok[2]);
+                break;
+            }
+        } else if (!strcmp(tok[0], "account") && nt == 4) {
+            /* account SERVER NAME PASSWORD: a login for ssh, scp and sftp on a server pc */
+            Device *d = dev_find(tok[1]);
+            if (!d || d->type != DEV_PC || d->naccts >= 8) {
+                rc = fail(err, errlen, ln, "account lines are for a pc (8 at most)", tok[1]);
+                break;
+            }
+            snprintf(d->accts[d->naccts].name, sizeof d->accts[0].name, "%s", tok[2]);
+            snprintf(d->accts[d->naccts++].pw, sizeof d->accts[0].pw, "%s", tok[3]);
+        } else if (!strcmp(tok[0], "file") && nt == 3) {
+            /* file DEVICE NAME: an empty file to start with */
+            Device *d = dev_find(tok[1]);
+            if (!d || d->nfiles >= 16) {
+                rc = fail(err, errlen, ln, "no such device", tok[1]);
+                break;
+            }
+            snprintf(d->files[d->nfiles].name, sizeof d->files[0].name, "%s", tok[2]);
+            d->files[d->nfiles++].data = xstrdup("");
+        } else if (!strcmp(tok[0], "record")) {
+            /* record NAME A|AAAA|CNAME|NS|PTR VALUE | record NAME MX PREF HOST */
+            static const char *T[] = { "", "A", "AAAA", "CNAME", "MX", "NS", "PTR" };
+            int type = 0;
+            for (int z = 1; z < 7 && nt >= 3; z++)
+                if (!strcasecmp(tok[2], T[z]))
+                    type = z;
+            uint32_t a4;
+            uint8_t a6[16];
+            if (!type || nt != (type == RR_MX ? 5 : 4) ||
+                (type == RR_A && ip_parse(tok[3], &a4) < 0) || (type == RR_AAAA && ip6_parse(tok[3], a6) < 0)) {
+                rc = fail(err, errlen, ln, "a record is: record NAME A|AAAA|CNAME|NS|PTR VALUE, "
+                          "or record NAME MX PREFERENCE HOST", nt >= 3 ? tok[2] : tok[0]);
+                break;
+            }
+            LAB.recs = xrealloc(LAB.recs, (size_t)(LAB.nrec + 1) * sizeof *LAB.recs);
+            Record *r = &LAB.recs[LAB.nrec++];
+            memset(r, 0, sizeof *r);
+            snprintf(r->name, sizeof r->name, "%s", tok[1]);
+            r->type = type;
+            r->pref = type == RR_MX ? atoi(tok[3]) : 0;
+            snprintf(r->value, sizeof r->value, "%s", tok[type == RR_MX ? 4 : 3]);
         } else if (!strcmp(tok[0], "link") && nt == 5) {
             Device *a = dev_find(tok[1]), *b = dev_find(tok[3]);
             if (!a || !b) {
@@ -665,6 +741,13 @@ void lab_save_state(void)
     for (int i = 0; i < LAB.ndev; i++)
         if (LAB.devs[i].ssh_keys)
             buf_printf(&b, "keys %s %d\n", LAB.devs[i].name, LAB.devs[i].ssh_keys);
+    /* files: a PC's folder, a device's flash */
+    for (int i = 0; i < LAB.ndev; i++)
+        for (int k = 0; k < LAB.devs[i].nfiles; k++) {
+            buf_printf(&b, "file %s %zu %s\n", LAB.devs[i].name, strlen(LAB.devs[i].files[k].data), LAB.devs[i].files[k].name);
+            buf_adds(&b, LAB.devs[i].files[k].data);
+            buf_adds(&b, "\n");
+        }
     char *path = state_path();
     Buf tmp = {0};
     buf_printf(&tmp, "%s.tmp", path);
@@ -781,6 +864,23 @@ int lab_restore_state(void)
         char *chunk = xstrndup(body, n);
         if (d && !strcmp(tag, "running")) {
             boot_apply(d, chunk);
+        } else if (d && !strcmp(tag, "file")) {
+            char fname[64];
+            if (sscanf(p, "file %*s %*u %63s", fname) == 1) {
+                int k;
+                for (k = 0; k < d->nfiles; k++)
+                    if (!strcmp(d->files[k].name, fname))
+                        break;
+                if (k == d->nfiles && k < 16) {
+                    d->nfiles++;
+                    snprintf(d->files[k].name, sizeof d->files[k].name, "%s", fname);
+                    d->files[k].data = NULL;
+                }
+                if (k < 16) {
+                    free(d->files[k].data);
+                    d->files[k].data = xstrdup(chunk);
+                }
+            }
         } else if (d && !strcmp(tag, "startup")) {
             free(d->startup);
             d->startup = xstrdup(chunk);

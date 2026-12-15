@@ -1001,6 +1001,106 @@ class SpanningTree(unittest.TestCase):
         self.assertIn('Switch is in rapid-pvst mode', ex('SW1', 'show spanning-tree summary'))
 
 
+def logs(dev, wait=0.6):
+    time.sleep(wait)
+    return ex(dev, 'show logging')
+
+
+class StpGuards(unittest.TestCase):
+    """Root guard, loop guard, BPDU filter, spanning tree off, storm control."""
+
+    def setUp(self):
+        lab(STP_LAB)
+
+    def test_root_guard(self):
+        ex('SW1', 'conf t', 'int range g0/1 - 2', 'spanning-tree guard root')
+        self.assertIn(' spanning-tree guard root\n', ex('SW1', 'show running-config interface g0/1'))
+        out = ex('SW3', 'conf t', 'spanning-tree vlan 1 priority 0')
+        out = logs('SW1')
+        self.assertIn('%SPANTREE-2-ROOTGUARD_BLOCK: Root guard blocking port GigabitEthernet0/2 on VLAN0001.', out)
+        sw1 = ex('SW1', 'show spanning-tree vlan 1')
+        self.assertIn('This bridge is the root', sw1)
+        self.assertRegex(sw1, r'Gi0/2 +Desg BKN\* \d+ +128\.\d+ +P2p \*ROOT_Inc')
+        out = ex('SW1', 'show spanning-tree inconsistentports')
+        self.assertIn('VLAN0001             GigabitEthernet0/2       Root Inconsistent', out)
+        self.assertIn('Number of inconsistent ports (segments) in the system : 2', out)
+        self.assertIn('bytes=32 time', ex('PC1', 'ping 10.0.0.3'))
+        ex('SW3', 'conf t', 'no spanning-tree vlan 1 priority 0')
+        self.assertIn('ROOTGUARD_UNBLOCK: Root guard unblocking port GigabitEthernet0/2', logs('SW1'))
+        self.assertIn('in the system : 0', ex('SW1', 'show spanning-tree inconsistentports'))
+
+    def test_bpdu_loss_without_loop_guard_storms(self):
+        self.assertEqual(ports('SW3')['Gi0/2'], ('Altn', 'BLK'))
+        ex('SW2', 'conf t', 'int g0/2', 'spanning-tree bpdufilter enable')
+        self.assertEqual(ports('SW3')['Gi0/2'], ('Desg', 'FWD'))
+        self.assertIn('%SW_MATM-4-MACFLAP_NOTIF: Host', logs('SW3'))
+        self.assertNotIn('bytes=32 time', ex('PC1', 'ping 10.0.0.3'))
+        ex('SW2', 'conf t', 'int g0/2', 'no spanning-tree bpdufilter enable')
+        self.assertIn('bytes=32 time', ex('PC1', 'ping 10.0.0.3'))
+
+    def test_loop_guard(self):
+        ex('SW3', 'conf t', 'spanning-tree loopguard default')
+        self.assertIn('Loopguard Default                       is enabled', ex('SW3', 'show spanning-tree summary'))
+        self.assertIn('spanning-tree loopguard default\n', ex('SW3', 'show running-config'))
+        ex('SW2', 'conf t', 'int g0/2', 'spanning-tree bpdufilter enable')
+        self.assertIn(' spanning-tree bpdufilter enable\n', ex('SW2', 'show running-config interface g0/2'))
+        self.assertRegex(ex('SW3', 'show spanning-tree vlan 1'), r'Gi0/2 +Desg BKN\* .*\*LOOP_Inc')
+        self.assertIn('LOOPGUARD_BLOCK: Loop guard blocking port GigabitEthernet0/2 on VLAN0001.', logs('SW3'))
+        self.assertIn('bytes=32 time', ex('PC1', 'ping 10.0.0.3'))
+        ex('SW2', 'conf t', 'int g0/2', 'no spanning-tree bpdufilter enable')
+        self.assertEqual(ports('SW3')['Gi0/2'], ('Altn', 'BLK'))
+        self.assertIn('LOOPGUARD_UNBLOCK', logs('SW3'))
+
+    def test_bpdufilter_stops_bpduguard(self):
+        ex('SW2', 'conf t', 'int fa0/23', 'spanning-tree bpdufilter enable', 'spanning-tree bpduguard enable')
+        self.assertNotIn('err-disabled', ex('SW2', 'show interfaces status'))
+
+    def test_spanning_tree_off_storms(self):
+        for sw in ('SW1', 'SW2', 'SW3'):
+            ex(sw, 'conf t', 'no spanning-tree vlan 1')
+        self.assertIn('no spanning-tree vlan 1\n', ex('SW2', 'show running-config'))
+        self.assertIn('Spanning tree instance(s) for vlan 1 does not exist.', ex('SW1', 'show spanning-tree vlan 1'))
+        self.assertNotIn('bytes=32 time', ex('PC1', 'ping 10.0.0.3'))
+        ex('SW2', 'conf t', 'spanning-tree vlan 1')
+        ex('SW1', 'conf t', 'spanning-tree vlan 1')
+        ex('SW3', 'conf t', 'spanning-tree vlan 1')
+        self.assertIn('bytes=32 time', ex('PC1', 'ping 10.0.0.3'))
+
+    def test_bpdus_cross_a_switch_with_spanning_tree_off(self):
+        ex('SW2', 'conf t', 'int range fa0/23 - 24', 'shutdown')
+        ex('SW2', 'conf t', 'no spanning-tree vlan 1')
+        ex('SW3', 'conf t', 'no spanning-tree vlan 1')
+        # SW1 hears its own BPDUs come back through them: one of its ports is a backup
+        self.assertEqual(ports('SW1')['Gi0/2'], ('Back', 'BLK'))
+        self.assertIn('bytes=32 time', ex('PC1', 'ping 10.0.0.3'))
+        ex('SW1', 'conf t', 'no spanning-tree vlan 1')
+        self.assertNotIn('bytes=32 time', ex('PC1', 'ping 10.0.0.3'))
+
+    def test_storm_control_shutdown(self):
+        for sw in ('SW1', 'SW2', 'SW3'):
+            ex(sw, 'conf t', 'no spanning-tree vlan 1')
+        ex('SW1', 'conf t', 'int g0/2', 'storm-control broadcast level 1.00', 'storm-control action shutdown')
+        self.assertIn(' storm-control broadcast level 1.00\n storm-control action shutdown\n',
+                      ex('SW1', 'show running-config interface g0/2'))
+        # only one link left in the triangle (the Fa pair is a second SW2-SW3 loop)
+        ex('SW2', 'conf t', 'int range fa0/23 - 24', 'shutdown')
+        out = logs('SW1')
+        self.assertIn('%STORM_CONTROL-3-SHUTDOWN: A packet storm was detected on GigabitEthernet0/2. '
+                      'The interface has been disabled.', out)
+        self.assertIn('%PM-4-ERR_DISABLE: storm-control error detected on Gi0/2', out)
+        self.assertRegex(ex('SW1', 'show storm-control'), r'Gi0/2 +Error Disabled +1\.00% +1\.00% +0\.00%')
+        self.assertIn('bytes=32 time', ex('PC1', 'ping 10.0.0.3'))
+
+    def test_storm_control_filter(self):
+        ex('SW2', 'conf t', 'int g0/2', 'spanning-tree bpdufilter enable')   # a loop: SW1-SW2-SW3
+        ex('SW3', 'conf t', 'int g0/2', 'storm-control action trap', 'storm-control broadcast level 5')
+        self.assertIn('%STORM_CONTROL-3-FILTERED: A packet storm was detected on Gi0/2.', logs('SW3'))
+        self.assertRegex(ex('SW3', 'show storm-control g0/2'), r'Gi0/2 +Blocking +5\.00% +5\.00% +100\.00%')
+        self.assertIn('bytes=32 time', ex('PC1', 'ping 10.0.0.3'))
+        ex('SW2', 'conf t', 'int g0/2', 'no spanning-tree bpdufilter enable')
+        self.assertRegex(ex('SW3', 'show storm-control'), r'Gi0/2 +Forwarding +5\.00% ')
+
+
 class EtherChannel(unittest.TestCase):
 
     def setUp(self):
@@ -1673,6 +1773,204 @@ class Ospfv3(unittest.TestCase):
         self.assertIn(dr, ex('R1', 'show ipv6 ospf interface g0/0'))
 
 
+RA_LAB = """lab ra
+device R1 router at 2 0
+device ROGUE router at 30 0
+device SW1 switch at 14 7
+device PC1 pc at 14 14
+link R1 Gi0/0 SW1 Gi0/1
+link ROGUE Gi0/0 SW1 Fa0/3
+link SW1 Fa0/1 PC1 eth0
+config R1
+hostname R1
+ipv6 unicast-routing
+interface GigabitEthernet0/0
+ ipv6 address 2001:db8:1::1/64
+ no shutdown
+end
+config ROGUE
+hostname ROGUE
+ipv6 unicast-routing
+interface GigabitEthernet0/0
+ ipv6 address 2001:db8:bad::1/64
+ no shutdown
+end
+"""
+
+
+class RaGuard(unittest.TestCase):
+
+    def setUp(self):
+        lab(RA_LAB)
+
+    def test_rogue_router_then_ra_guard(self):
+        ex('ROGUE', 'conf t', 'int g0/0', 'ipv6 nd router-preference High')
+        self.assertIn(' ipv6 nd router-preference High\n', ex('ROGUE', 'show running-config interface g0/0'))
+        self.assertIn('2001:db8:bad:0:', ex('PC1', 'ipconfig'))
+        ex('SW1', 'conf t', 'ipv6 nd raguard policy HOSTS', 'device-role host', 'exit',
+           'int fa0/3', 'ipv6 nd raguard attach-policy HOSTS')
+        run = ex('SW1', 'show running-config')
+        self.assertIn('ipv6 nd raguard policy HOSTS\n', run)
+        self.assertIn(' ipv6 nd raguard attach-policy HOSTS\n', run)
+        out = ex('PC1', 'ipconfig')
+        self.assertIn('2001:db8:1:0:', out)
+        self.assertNotIn('2001:db8:bad', out)
+        out = ex('SW1', 'show ipv6 nd raguard policy HOSTS')
+        self.assertIn('  device-role host\n', out)
+        self.assertRegex(out, r'Fa0/3 +PORT +HOSTS +RA guard +vlan all')
+
+    def test_router_role_lets_ras_through(self):
+        ex('SW1', 'conf t', 'ipv6 nd raguard policy UPLINK', 'device-role router', 'exit',
+           'int g0/1', 'ipv6 nd raguard attach-policy UPLINK', 'int fa0/3', 'ipv6 nd raguard attach-policy')
+        self.assertIn(' ipv6 nd raguard attach-policy\n', ex('SW1', 'show running-config interface fa0/3'))
+        ex('ROGUE', 'conf t', 'int g0/0', 'ipv6 nd router-preference High')
+        self.assertIn('2001:db8:1:0:', ex('PC1', 'ipconfig'))
+
+
+AAA_LAB = """lab aaa
+device R1 router at 10 0
+device SRV1 pc at 0 8 ip 10.0.0.100/24 gw 10.0.0.1 serve tacacs,radius,scp
+device PC1 pc at 20 8 ip 10.0.1.10/24 gw 10.0.1.1
+link R1 Gi0/0 SRV1 eth0
+link R1 Gi0/1 PC1 eth0
+aaa SRV1 key S3cret
+aaa SRV1 user netadmin Adm1nPass 15
+aaa SRV1 user helpdesk Help1234
+account SRV1 backup Backup123
+config R1
+hostname R1
+ip domain name lab.local
+username local1 privilege 15 secret LocalPass1
+interface GigabitEthernet0/0
+ ip address 10.0.0.1 255.255.255.0
+ no shutdown
+interface GigabitEthernet0/1
+ ip address 10.0.1.1 255.255.255.0
+ no shutdown
+end
+"""
+AAA_TAC = ('conf t', 'aaa new-model', 'tacacs server TAC1', 'address ipv4 10.0.0.100', 'key S3cret', 'exit',
+           'aaa authentication login default group tacacs+ local', 'aaa authorization exec default group tacacs+ local',
+           'end')
+
+
+class Aaa(unittest.TestCase):
+
+    def setUp(self):
+        lab(AAA_LAB)
+        ex('R1', 'conf t', 'crypto key generate rsa general-keys modulus 2048', 'end')
+
+    def test_needs_new_model(self):
+        self.assertIn("% AAA must be enabled first: configure 'aaa new-model'",
+                      ex('R1', 'conf t', 'aaa authentication login default local'))
+        self.assertIn('no aaa new-model\n', ex('R1', 'show running-config'))
+
+    def test_tacacs_login_and_level(self):
+        ex('R1', *AAA_TAC)
+        run = ex('R1', 'show running-config')
+        self.assertIn('aaa new-model\n', run)
+        self.assertIn('aaa authentication login default group tacacs+ local\n', run)
+        self.assertIn('aaa authorization exec default group tacacs+ local\n', run)
+        self.assertIn('tacacs server TAC1\n address ipv4 10.0.0.100\n key S3cret\n', run)
+        out = ex('R1', 'test aaa group tacacs+ netadmin Adm1nPass legacy')
+        self.assertIn('Attempting authentication test to server-group tacacs+ using tacacs+', out)
+        self.assertIn('User was successfully authenticated.', out)
+        self.assertIn('User authentication request was rejected by server.',
+                      ex('R1', 'test aaa group tacacs+ netadmin wrong legacy'))
+        out = ex('PC1', 'ssh netadmin@10.0.1.1', 'Adm1nPass', 'show privilege', 'exit')
+        self.assertIn('Current privilege level is 15', out)
+        out = ex('PC1', 'ssh helpdesk@10.0.1.1', 'Help1234', 'show privilege', 'exit')
+        self.assertIn('Current privilege level is 1', out)
+        # the server answered: a reject is final, the local user is not tried
+        self.assertIn('Permission denied', ex('PC1', 'ssh local1@10.0.1.1', 'LocalPass1', 'x', 'y'))
+        self.assertRegex(ex('R1', 'show aaa servers'), r'TACACS\+: id 1, .*host 10\.0\.0\.100.*hostname TAC1')
+
+    def test_fallback_to_local_when_server_is_down(self):
+        ex('R1', *AAA_TAC)
+        ex('R1', 'conf t', 'int g0/0', 'shutdown')
+        self.assertIn('No authoritative response from any server.',
+                      ex('R1', 'test aaa group tacacs+ netadmin Adm1nPass legacy'))
+        out = ex('PC1', 'ssh local1@10.0.1.1', 'LocalPass1', 'show privilege', 'exit')
+        self.assertIn('Current privilege level is 15', out)
+
+    def test_wrong_key_is_no_answer(self):
+        ex('R1', *AAA_TAC)
+        ex('R1', 'conf t', 'tacacs server TAC1', 'key Wrong')
+        self.assertIn('No authoritative response from any server.',
+                      ex('R1', 'test aaa group tacacs+ netadmin Adm1nPass'))
+
+    def test_no_exec_authorization_starts_at_level_1(self):
+        ex('R1', *AAA_TAC)
+        ex('R1', 'conf t', 'no aaa authorization exec default')
+        out = ex('PC1', 'ssh netadmin@10.0.1.1', 'Adm1nPass', 'show privilege', 'exit')
+        self.assertIn('Current privilege level is 1', out)
+
+    def test_radius_and_named_list(self):
+        out = ex('R1', 'conf t', 'aaa new-model', 'radius server RAD1',
+                 'address ipv4 10.0.0.100 auth-port 1812 acct-port 1813', 'key S3cret', 'exit',
+                 'aaa authentication login VTY group radius local', 'line vty 0 4', 'login authentication VTY', 'end')
+        run = ex('R1', 'show running-config')
+        self.assertIn('radius server RAD1\n address ipv4 10.0.0.100 auth-port 1812 acct-port 1813\n key S3cret\n', run)
+        self.assertIn(' login authentication VTY\n', run)
+        self.assertIn('User was successfully authenticated.', ex('R1', 'test aaa group radius helpdesk Help1234 new-code'))
+        out = ex('PC1', 'ssh helpdesk@10.0.1.1', 'Help1234', 'show privilege', 'exit')
+        self.assertIn('Current privilege level is 1', out)
+
+    def test_legacy_servers(self):
+        ex('R1', 'conf t', 'aaa new-model', 'tacacs-server host 10.0.0.100 key S3cret',
+           'radius-server host 10.0.0.100 key S3cret', 'end')
+        run = ex('R1', 'show running-config')
+        self.assertIn('tacacs-server host 10.0.0.100 key S3cret\n', run)
+        self.assertIn('radius-server host 10.0.0.100 key S3cret\n', run)
+        self.assertIn('successfully', ex('R1', 'test aaa group tacacs+ netadmin Adm1nPass'))
+
+
+class Scp(unittest.TestCase):
+
+    def setUp(self):
+        lab(AAA_LAB)
+
+    def test_backup_and_restore_with_scp(self):
+        out = ex('R1', 'copy running-config scp:', '10.0.0.100', 'backup', '', 'Backup123')
+        self.assertIn('Writing r1-confg', out)
+        self.assertRegex(out, r'!\n\d+ bytes copied in')
+        out = ex('SRV1', 'dir')
+        self.assertIn('r1-confg', out)
+        self.assertIn('hostname R1', ex('SRV1', 'type r1-confg'))
+        out = ex('R1', 'copy running-config scp:', '10.0.0.100', 'backup', '', 'nope')
+        self.assertIn('%Error opening scp://backup@10.0.0.100/r1-confg (Permission denied)', out)
+        ex('R1', 'conf t', 'hostname CHANGED', 'end')
+        out = ex('R1', 'copy scp: running-config', '10.0.0.100', 'backup', 'r1-confg', '', 'Backup123')
+        self.assertIn('hostname R1\n', ex('R1', 'show running-config'))
+
+    def test_sftp_and_flash(self):
+        out = ex('R1', 'copy running-config sftp:', '10.0.0.100', 'backup', 'r1-sftp.cfg', 'Backup123')
+        self.assertNotIn('Sink', out)
+        self.assertIn('r1-sftp.cfg', ex('SRV1', 'dir'))
+        out = ex('R1', 'copy sftp: flash:', '10.0.0.100', 'backup', 'r1-sftp.cfg', '', 'Backup123')
+        self.assertIn('r1-sftp.cfg', ex('R1', 'show flash:'))
+        self.assertIn('No such file or directory',
+                      ex('R1', 'copy scp: flash:', '10.0.0.100', 'backup', 'missing.cfg', '', 'Backup123'))
+        self.assertIn('Timed out', ex('R1', 'copy running-config scp:', '10.0.0.99', 'backup', '', 'x'))
+
+    def test_router_as_scp_server(self):
+        ex('PC1', 'scp backup@10.0.0.100:x x')   # nothing to fetch
+        out = ex('PC1', 'scp local1@10.0.1.1:running-config r1.cfg', 'LocalPass1')
+        self.assertIn('Connection refused', out)
+        ex('R1', 'conf t', 'crypto key generate rsa general-keys modulus 2048', 'aaa new-model',
+           'aaa authentication login default local', 'ip scp server enable', 'end')
+        self.assertIn('lost connection', ex('PC1', 'scp local1@10.0.1.1:running-config r1.cfg', 'LocalPass1'))
+        ex('R1', 'conf t', 'aaa authorization exec default local', 'end')
+        self.assertIn('ip scp server enable\n', ex('R1', 'show running-config'))
+        out = ex('PC1', 'scp local1@10.0.1.1:running-config r1.cfg', 'LocalPass1')
+        self.assertIn('r1.cfg', out)
+        self.assertIn('100%', out)
+        self.assertIn('hostname R1', ex('PC1', 'type r1.cfg'))
+        out = ex('PC1', 'scp r1.cfg local1@10.0.1.1:flash:/r1.cfg', 'LocalPass1')
+        self.assertIn('100%', out)
+        self.assertIn('r1.cfg', ex('R1', 'dir flash:'))
+
+
 class Services(unittest.TestCase):
 
     def setUp(self):
@@ -1724,6 +2022,34 @@ class Services(unittest.TestCase):
                                                   'nslookup R1'))
         self.assertIn("can't find nobody: Non-existent domain", ex('SRV1', 'nslookup nobody'))
         self.assertIn('Pinging r3 [10.0.13.2] with 32 bytes of data:', ex('SRV1', 'ping r3'))
+
+    def test_dns_records(self):
+        lab(SVC_LAB + """record www.example.com CNAME web.example.com
+record web.example.com A 10.3.3.100
+record web.example.com AAAA 2001:db8:3::100
+record example.com MX 10 mail.example.com
+record example.com MX 20 mail2.example.com
+record mail.example.com A 10.3.3.25
+record example.com NS SRV1
+""")
+        ex('SRV1', 'netsh interface ipv4 set dnsservers "Ethernet0" static 10.3.3.100')
+        out = ex('SRV1', 'nslookup www.example.com')
+        self.assertIn('Server:  SRV1\nAddress:  10.3.3.100\n', out)
+        self.assertIn('Name:    web.example.com\nAddresses:  2001:db8:3::100\n          10.3.3.100\n'
+                      'Aliases:  www.example.com\n', out)
+        self.assertIn('Address:  10.3.3.100\n', ex('SRV1', 'nslookup -type=A web.example.com').split('\n\n', 1)[1])
+        self.assertIn('Address:  2001:db8:3::100', ex('SRV1', 'nslookup -type=AAAA web.example.com'))
+        self.assertIn('www.example.com\tcanonical name = web.example.com', ex('SRV1', 'nslookup -type=CNAME www.example.com'))
+        out = ex('SRV1', 'nslookup -type=MX example.com')
+        self.assertIn('example.com\tMX preference = 10, mail exchanger = mail.example.com\n', out)
+        self.assertIn('MX preference = 20, mail exchanger = mail2.example.com', out)
+        self.assertIn('example.com\tnameserver = SRV1', ex('SRV1', 'nslookup -type=NS example.com'))
+        self.assertIn('Name:    mail.example.com\nAddress:  10.3.3.25', ex('SRV1', 'nslookup 10.3.3.25'))
+        self.assertIn('Name:    SRV1\nAddress:  10.3.3.100', ex('SRV1', 'nslookup 10.3.3.100'))
+        self.assertIn('25.3.3.10.in-addr.arpa\tname = mail.example.com',
+                      ex('SRV1', 'nslookup -type=PTR 25.3.3.10.in-addr.arpa'))
+        self.assertIn('unknown query type: SRV', ex('SRV1', 'nslookup -type=SRV example.com'))
+        self.assertIn('!!!!!', ex('R3', 'conf t', 'ip name-server 10.3.3.100', 'ip domain lookup', 'end', 'ping www.example.com'))
 
     def test_lldp_and_cdp(self):
         self.assertIn('% LLDP is not enabled', ex('R1', 'show lldp neighbors'))

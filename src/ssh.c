@@ -291,6 +291,22 @@ int vty_login(const Line *l)
     return l->login ? l->login : l->no_login ? 0 : 1;
 }
 
+/* how a device's vty asks: under aaa new-model always a username, as login local does */
+static int dev_login(Device *d)
+{
+    return d->aaa ? 2 : vty_login(&d->vty);
+}
+
+/* the password check: AAA's method list, or the local users, or the line's password */
+static int check_pw(Session *s, Device *rd, const char *pw)
+{
+    if (rd->aaa)
+        return aaa_login(rd, rd->vty.auth_list, s->user, pw, &s->aaa_priv);
+    if (vty_login(&rd->vty) == 2)
+        return user_ok(rd, s->user, pw);
+    return rd->vty.password && !strcmp(rd->vty.password, pw);
+}
+
 static Device *owner_of(uint32_t ip)
 {
     for (int i = 0; i < LAB.ndev; i++)
@@ -326,7 +342,7 @@ static void enter(Session *s)
     s->pc = 0;
     s->mode = M_USER;
     int u = user_find(r, s->user);
-    if (u >= 0 && r->users[u].priv == 15 && vty_login(&r->vty) == 2)
+    if (r->aaa ? s->aaa_priv == 15 : u >= 0 && r->users[u].priv == 15 && vty_login(&r->vty) == 2)
         s->mode = M_PRIV;
     s->logged_in = 1;
     s->from = s->pending_from;
@@ -407,7 +423,7 @@ static void connect_to(Session *s, uint32_t ip, int ssh, const char *user)
     if (!pc && !ssh)
         out(s, "Open\n");
     Line *l = &rd->vty;
-    int login = vty_login(l);
+    int login = dev_login(rd);
     if (ssh && login != 2) {
         /* SSH with no local users: the server takes no password */
         if (pc)
@@ -461,7 +477,7 @@ void remote_answer(Session *s, int what, const char *a)
         ask(s, ASK_VTY_PASS, "Password: ");
         return;
     case ASK_VTY_PASS: {
-        int ok = vty_login(&rd->vty) == 2 ? user_ok(rd, s->user, a) : rd->vty.password && !strcmp(rd->vty.password, a);
+        int ok = check_pw(s, rd, a);
         if (ok) {
             out(s, "\n");
             enter(s);
@@ -474,7 +490,7 @@ void remote_answer(Session *s, int what, const char *a)
             return;
         }
         if (++s->pw_tries < 3) {
-            if (vty_login(&rd->vty) == 2) {
+            if (dev_login(rd) == 2) {
                 out(s, "% Login invalid\n\n");
                 ask(s, ASK_VTY_USER, "Username: ");
             } else
@@ -486,8 +502,9 @@ void remote_answer(Session *s, int what, const char *a)
         outf(s, s->pc ? "\nConnection to host lost.\n" : "\n[Connection to %s closed by foreign host]\n", ips);
         return;
     }
-    case ASK_SSH_PASS:
-        if (!user_ok(rd, s->user, a)) {
+    case ASK_SSH_PASS: {
+        int ok = check_pw(s, rd, a);
+        if (!ok) {
             login_failed(rd, s->user, s->pending_from, 22);
             if (login_blocked(rd)) {
                 s->rdev = NULL;
@@ -495,7 +512,7 @@ void remote_answer(Session *s, int what, const char *a)
                 return;
             }
         }
-        if (user_ok(rd, s->user, a)) {
+        if (ok) {
             out(s, "\n");
             if (rd->banner_motd)
                 outf(s, "%s\n", rd->banner_motd);
@@ -519,6 +536,7 @@ void remote_answer(Session *s, int what, const char *a)
         else
             out(s, "% Authentication failed.\n");
         return;
+    }
     }
 }
 

@@ -711,29 +711,131 @@ void pc_snmp(Session *s, char **t, int n)
 
 /* --- DNS ------------------------------------------------------------------------------------------- */
 
-/* what a lab's DNS server knows: every device by its lab name or hostname */
-static int zone_lookup(const char *name, uint32_t *ip)
+/*
+ * What a lab's DNS server knows: every device by its lab name or hostname
+ * (A from its first IPv4 address, AAAA from its first global IPv6 one, PTR
+ * back from those), plus the lab file's record lines.
+ */
+static int name_eq(const char *a, const char *b)
+{
+    size_t la = strlen(a), lb = strlen(b);
+    if (la && a[la - 1] == '.')
+        la--;
+    if (lb && b[lb - 1] == '.')
+        lb--;
+    return la == lb && !strncasecmp(a, b, la);
+}
+
+static Device *zone_dev(const char *name)
 {
     char n[64];
     snprintf(n, sizeof n, "%s", name);
     char *dot = strchr(n, '.');
-    for (int i = 0; i < LAB.ndev; i++) {
-        Device *x = &LAB.devs[i];
-        int hit = !strcasecmp(x->name, n) || !strcasecmp(x->hostname, n);
-        if (!hit && dot) {
-            *dot = '\0';
-            hit = !strcasecmp(x->name, n) || !strcasecmp(x->hostname, n);
-            *dot = '.';
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < LAB.ndev; i++) {
+            Device *x = &LAB.devs[i];
+            if (!strcasecmp(x->name, n) || !strcasecmp(x->hostname, n))
+                return x;
         }
-        if (!hit)
+        if (!dot)
+            break;
+        *dot = '\0';
+    }
+    return NULL;
+}
+
+static int dev_v4(Device *x, uint32_t *ip)
+{
+    for (int k = 0; k < x->nif; k++)
+        if (x->ifs[k].ip_set && if_up(x, k)) {
+            *ip = x->ifs[k].ip;
+            return 0;
+        }
+    return -1;
+}
+
+static int dev_v6(Device *x, uint8_t a[16])
+{
+    for (int k = 0; k < x->nif; k++) {
+        uint8_t l[4][16];
+        int pl[4];
+        if (!if_up(x, k) || v6_addrs(x, k, l, pl, 4) < 1)
             continue;
-        for (int k = 0; k < x->nif; k++)
-            if (x->ifs[k].ip_set && if_up(x, k)) {
-                *ip = x->ifs[k].ip;
-                return 0;
-            }
+        memcpy(a, l[0], 16);
+        return 0;
     }
     return -1;
+}
+
+static const Record *rec(const char *name, int type, int nth)
+{
+    for (int k = 0; k < LAB.nrec; k++)
+        if (LAB.recs[k].type == type && name_eq(LAB.recs[k].name, name) && nth-- == 0)
+            return &LAB.recs[k];
+    return NULL;
+}
+
+/* where a name's CNAME chain ends (name itself if it has none) */
+static const char *canonical(const char *name)
+{
+    for (int hop = 0; hop < 8; hop++) {
+        const Record *c = rec(name, RR_CNAME, 0);
+        if (!c)
+            break;
+        name = c->value;
+    }
+    return name;
+}
+
+static int zone_a(const char *name, uint32_t *ip)
+{
+    name = canonical(name);
+    const Record *r = rec(name, RR_A, 0);
+    if (r)
+        return ip_parse(r->value, ip);
+    Device *x = zone_dev(name);
+    return x ? dev_v4(x, ip) : -1;
+}
+
+static int zone_aaaa(const char *name, uint8_t a[16])
+{
+    name = canonical(name);
+    const Record *r = rec(name, RR_AAAA, 0);
+    if (r)
+        return ip6_parse(r->value, a);
+    Device *x = zone_dev(name);
+    return x ? dev_v6(x, a) : -1;
+}
+
+/* the name an IPv4 address goes back to */
+static int zone_ptr(uint32_t ip, char *out, size_t n)
+{
+    char arpa[48];
+    snprintf(arpa, sizeof arpa, "%u.%u.%u.%u.in-addr.arpa", ip & 255, (ip >> 8) & 255, (ip >> 16) & 255, ip >> 24);
+    const Record *r = rec(arpa, RR_PTR, 0);
+    if (r) {
+        snprintf(out, n, "%s", r->value);
+        return 0;
+    }
+    for (int i = 0; i < LAB.ndev; i++)
+        for (int k = 0; k < LAB.devs[i].nif; k++)
+            if (LAB.devs[i].ifs[k].ip_set && LAB.devs[i].ifs[k].ip == ip) {
+                snprintf(out, n, "%s", LAB.devs[i].name);
+                return 0;
+            }
+    for (int k = 0; k < LAB.nrec; k++) {
+        uint32_t a;
+        if (LAB.recs[k].type == RR_A && ip_parse(LAB.recs[k].value, &a) == 0 && a == ip) {
+            snprintf(out, n, "%s", LAB.recs[k].name);
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static int zone_lookup(const char *name, uint32_t *ip)
+{
+    return zone_a(name, ip);
 }
 
 int dns_resolve(Device *d, const char *name, uint32_t *ip, uint32_t *server)
@@ -871,11 +973,69 @@ int sh_hosts(Session *s, char **v, int n, int neg)
     return 0;
 }
 
-void pc_nslookup(Session *s, const char *name)
+/* a.b.c.d.in-addr.arpa -> the address */
+static int arpa_ip(const char *name, uint32_t *ip)
+{
+    unsigned o[4];
+    char rest[32];
+    if (sscanf(name, "%u.%u.%u.%u.%31s", &o[0], &o[1], &o[2], &o[3], rest) != 5 ||
+        (strcasecmp(rest, "in-addr.arpa") && strcasecmp(rest, "in-addr.arpa.")))
+        return -1;
+    for (int k = 0; k < 4; k++)
+        if (o[k] > 255)
+            return -1;
+    *ip = o[3] << 24 | o[2] << 16 | o[1] << 8 | o[0];
+    return 0;
+}
+
+/*
+ * nslookup [-type=A|AAAA|CNAME|MX|NS|PTR|ANY] NAME [SERVER], as Windows
+ * prints it. An address for NAME asks for its PTR record.
+ */
+void pc_nslookup(Session *s, int n, char **t)
 {
     Device *d = s->dev;
-    uint32_t ip, srv;
-    int rc = dns_resolve(d, name, &ip, &srv);
+    static const char *T[] = { "", "A", "AAAA", "CNAME", "MX", "NS", "PTR" };
+    int type = 0;           /* 0: Windows' default, A and AAAA */
+    const char *name = NULL, *server = NULL;
+    for (int k = 1; k < n; k++) {
+        if (!strncasecmp(t[k], "-type=", 6) || !strncasecmp(t[k], "-q=", 3) || !strncasecmp(t[k], "-querytype=", 11)) {
+            const char *v = strchr(t[k], '=') + 1;
+            int found = -1;
+            for (int z = 1; z < 7; z++)
+                if (!strcasecmp(v, T[z]))
+                    found = z;
+            if (!strcasecmp(v, "any"))
+                found = 0;
+            if (found < 0) {
+                outf(s, "unknown query type: %s\n", v);
+                return;
+            }
+            type = found;
+        } else if (!name)
+            name = t[k];
+        else if (!server)
+            server = t[k];
+    }
+    if (!name) {
+        out(s, "Usage: nslookup [-type=A|AAAA|CNAME|MX|NS|PTR] NAME [SERVER]\n");
+        return;
+    }
+    /* the server: the one named, or the PC's own */
+    uint32_t srv = 0;
+    int rc;
+    if (server) {
+        if (ip_parse(server, &srv) < 0) {
+            outf(s, "*** Can't find address for server %s: Non-existent domain\n", server);
+            return;
+        }
+        PingResult r;
+        rc = net_connect(d, srv, P_UDP, 53, &r) == 0 ? 0 : -3;
+    } else {
+        uint32_t dummy;
+        rc = dns_resolve(d, "", &dummy, &srv);
+        rc = rc == -2 || rc == 0 ? 0 : rc;
+    }
     char sv[16];
     ip_str(srv, sv);
     if (rc == -1) {
@@ -889,14 +1049,88 @@ void pc_nslookup(Session *s, const char *name)
                 "*** Request to UnKnown timed-out\n", sv);
         return;
     }
-    outf(s, "Server:  UnKnown\nAddress:  %s\n\n", sv);
-    if (rc == -2) {
-        outf(s, "*** UnKnown can't find %s: Non-existent domain\n", name);
+    char sname[64];
+    if (zone_ptr(srv, sname, sizeof sname) < 0)
+        snprintf(sname, sizeof sname, "UnKnown");
+    outf(s, "Server:  %s\nAddress:  %s\n\n", sname, sv);
+    uint32_t ip;
+    char a[48];
+    /* an address: the PTR lookup Windows does for it */
+    if (ip_parse(name, &ip) == 0 || ((type == RR_PTR || !type) && arpa_ip(name, &ip) == 0)) {
+        char host[64];
+        if (zone_ptr(ip, host, sizeof host) < 0) {
+            outf(s, "*** %s can't find %s: Non-existent domain\n", sname, name);
+            return;
+        }
+        ip_str(ip, a);
+        if (type == RR_PTR || arpa_ip(name, &ip) == 0) {
+            char arpa[48];
+            snprintf(arpa, sizeof arpa, "%u.%u.%u.%u.in-addr.arpa", ip & 255, (ip >> 8) & 255, (ip >> 16) & 255,
+                     ip >> 24);
+            outf(s, "%s\tname = %s\n", arpa, host);
+        } else
+            outf(s, "Name:    %s\nAddress:  %s\n\n", host, a);
         return;
     }
-    char a[16];
-    ip_str(ip, a);
-    outf(s, "Name:    %s\nAddress:  %s\n\n", name, a);
+    int any = 0;
+    switch (type) {
+    case RR_CNAME:
+    case RR_MX:
+    case RR_NS: {
+        /* a CNAME answers any of these with what it points at */
+        const Record *c = rec(name, RR_CNAME, 0);
+        if (c && type != RR_CNAME) {
+            outf(s, "%s\tcanonical name = %s\n", name, c->value);
+            name = canonical(name);
+            any = 1;
+        }
+        for (int k = 0;; k++) {
+            const Record *r = rec(name, type, k);
+            if (!r)
+                break;
+            any = 1;
+            if (type == RR_CNAME)
+                outf(s, "%s\tcanonical name = %s\n", name, r->value);
+            else if (type == RR_MX)
+                outf(s, "%s\tMX preference = %d, mail exchanger = %s\n", name, r->pref, r->value);
+            else
+                outf(s, "%s\tnameserver = %s\n", name, r->value);
+        }
+        if (!any) {
+            if (zone_dev(name) || rec(name, RR_A, 0) || rec(name, RR_AAAA, 0))
+                outf(s, "%s\n\tprimary name server = %s\n\tresponsible mail addr = hostmaster\n", name, sname);
+            else
+                outf(s, "*** %s can't find %s: Non-existent domain\n", sname, name);
+        }
+        return;
+    }
+    case RR_PTR:
+        outf(s, "*** %s can't find %s: Non-existent domain\n", sname, name);
+        return;
+    }
+    uint8_t a6[16];
+    int has4 = type != RR_AAAA && zone_a(name, &ip) == 0;
+    int has6 = type != RR_A && zone_aaaa(name, a6) == 0;
+    if (!has4 && !has6) {
+        if (zone_dev(name) || rec(canonical(name), RR_MX, 0) || rec(canonical(name), RR_NS, 0))
+            outf(s, "Name:    %s\n\n", canonical(name));      /* it exists, with no address of that kind */
+        else
+            outf(s, "*** %s can't find %s: Non-existent domain\n", sname, name);
+        return;
+    }
+    outf(s, "Name:    %s\n", canonical(name));
+    char b6[48] = "";
+    if (has6)
+        ip6_str(a6, b6, 0);
+    if (has4)
+        ip_str(ip, a);
+    if (has4 && has6)
+        outf(s, "Addresses:  %s\n          %s\n", b6, a);
+    else
+        outf(s, "Address:  %s\n", has4 ? a : b6);
+    if (strcmp(canonical(name), name))
+        outf(s, "Aliases:  %s\n", name);
+    out(s, "\n");
 }
 
 /* --- LLDP ---------------------------------------------------------------------------------------------- */

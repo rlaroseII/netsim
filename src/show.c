@@ -80,12 +80,17 @@ static void line_text(Buf *b, const Device *d, const Line *l, const char *head, 
     }
     if (l->logging_sync)
         buf_adds(b, " logging synchronous\n");
-    if (l->login == 2)
+    if (l->auth_list[0])
+        buf_printf(b, " login authentication %s\n", l->auth_list);
+    if (d->aaa) {
+        /* under aaa new-model the line's login is its list's */
+    } else if (l->login == 2)
         buf_adds(b, " login local\n");
     else if (l->login == 1 || (vty_default_login && !l->no_login))
         buf_adds(b, " login\n");
     else if (vty_default_login)
         buf_adds(b, " no login\n");
+    (void)0;
     if (vty_default_login && !(l->transport_ssh && l->transport_telnet)) {
         if (l->transport_ssh && !l->transport_telnet)
             buf_adds(b, " transport input ssh\n");
@@ -124,6 +129,7 @@ static void iface_text(Buf *b, const Device *d, int i)
             buf_adds(b, " switchport nonegotiate\n");
         l2_if_text(b, d, i);
         snoop_if_text(b, d, i);
+        raguard_if_text(b, d, i);
         if (f->shutdown)
             buf_adds(b, " shutdown\n");
         if (f->duplex[0])
@@ -193,7 +199,7 @@ char *config_text(Device *d)
         }
         buf_adds(&b, "!\n");
     }
-    buf_adds(&b, "no aaa new-model\n");
+    aaa_text(&b, d);
     clock_text(&b, d);
     login_text(&b, d);
     users_config_text(&b, d);
@@ -208,8 +214,12 @@ char *config_text(Device *d)
     if (d->domain_name)
         buf_printf(&b, sw ? "ip domain-name %s\n" : "ip domain name %s\n", d->domain_name);
     dns_text(&b, d);
-    if (sw)
+    if (d->scp_server)
+        buf_adds(&b, "ip scp server enable\n");
+    if (sw) {
         snoop_text(&b, d);
+        raguard_text(&b, d);
+    }
     if (!sw)
         buf_adds(&b, d->v6_routing ? "ip cef\nipv6 unicast-routing\nipv6 cef\n" : "ip cef\nno ipv6 cef\n");
     buf_adds(&b, "!\n");
@@ -280,6 +290,10 @@ char *config_text(Device *d)
         logging_host_text(&b, d);
         snmp_text(&b, d);
         buf_adds(&b, "control-plane\n!\n");
+    }
+    if (d->naaa_srv || d->tacacs_key[0] || d->radius_key[0]) {
+        aaa_server_text(&b, d);
+        buf_adds(&b, "!\n");
     }
     if (d->banner_motd)
         buf_printf(&b, "banner motd ^C%s^C\n", d->banner_motd);
@@ -1214,6 +1228,13 @@ int sh_flash(Session *s, char **v, int n, int neg)
     for (int i = 2; i <= MAX_VLAN; i++)
         if (d->vlan_name[i] && (i < 1002 || i > 1005))
             vlans++;
+    if (d->type == DEV_ROUTER) {
+        out(s, "Directory of flash0:/\n\n");
+        out(s, "    1  -rw-    97794040  Mar 1 1993 00:03:53 +00:00  c2900-universalk9-mz.SPA.152-4.M4.bin\n");
+        flash_files(s, 2);
+        out(s, "\n256487424 bytes total (158687232 bytes free)\n");
+        return 0;
+    }
     out(s, "Directory of flash:/\n\n");
     outf(s, "    2  -rwx     %4d   Mar 1 1993 00:07:13 +00:00  multiple-fs\n", 1048);
     if (vlans)
@@ -1221,6 +1242,7 @@ int sh_flash(Session *s, char **v, int n, int neg)
     out(s, "    4  -rwx  4670455   Mar 1 1993 00:03:53 +00:00  c2960-lanbasek9-mz.150-2.SE4.bin\n");
     if (d->startup)
         outf(s, "    5  -rwx     %4zu   Mar 1 1993 00:07:13 +00:00  config.text\n", strlen(d->startup));
+    flash_files(s, 6);
     out(s, "\n32514048 bytes total (24543232 bytes free)\n");
     return 0;
 }

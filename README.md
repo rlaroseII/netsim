@@ -46,12 +46,33 @@ IOS's layouts. A command IOS has and netsim does not simulate says so.
 - **DHCP**: server pools and exclusions, relay (`ip helper-address`),
   router and PC clients.
 - **Spanning tree**: PVST+ and Rapid PVST+, root election, priorities and
-  root primary/secondary, portfast, BPDU guard and err-disable.
+  root primary/secondary, portfast, BPDU guard and err-disable, root guard
+  and loop guard (`*ROOT_Inc`, `*LOOP_Inc`, `show spanning-tree
+  inconsistentports`), BPDU filter, `no spanning-tree vlan N`.
+- **Broadcast storms**: a loop that spanning tree does not block (it is
+  off, or BPDUs are filtered) storms: ARP drowns, pings fail, switches log
+  MAC flapping. **Storm control** (`storm-control broadcast level`,
+  `action shutdown|trap`, `show storm-control`) filters it or err-disables
+  the port.
   **EtherChannel**: LACP, PAgP and on. **Port security**: maximum,
   sticky, violation modes.
 - **Remote access**: usernames, RSA keys, `ip ssh version`, `login local`,
   `transport input`, telnet and ssh between devices (and from PCs), show
   users, show ip ssh.
+- **AAA**: `aaa new-model`, login method lists (`group tacacs+`, `group
+  radius`, `local`, `none`; default and named, `login authentication` on
+  the vtys), `aaa authorization exec` (the level a login starts at), TACACS+
+  and RADIUS servers (`tacacs server`, `radius server`, and the older
+  `tacacs-server host`, `radius-server host`), `test aaa group`, `show aaa
+  servers`. A server that answers decides; one that does not (down, or a
+  key that does not match) passes the login to the next method.
+- **File copies**: `copy running-config|startup-config|flash: scp:|sftp:`
+  and back into running-config, startup-config or flash:, `ip scp server
+  enable` (with the AAA it needs), `dir`, `show flash:`; PCs' `scp`, `dir`
+  and `type`.
+- **IPv6 first-hop security**: RA guard (`ipv6 nd raguard policy`,
+  `device-role host|router`, `attach-policy`), `ipv6 nd router-preference`
+  (a rogue router that sets High wins the hosts until RA guard drops it).
 - **IPv6**: global, EUI-64 and link-local addresses, `ipv6 unicast-routing`,
   SLAAC on PCs, static routes (next hop, interface, link-local, floating),
   neighbor discovery, ping and traceroute, `show ipv6 interface [brief]`,
@@ -72,8 +93,8 @@ IOS's layouts. A command IOS has and netsim does not simulate says so.
 - **Services**: NTP (`ntp server`, `ntp master`, `clock timezone`,
   associations and status), syslog (`logging host`, `trap`, `console`,
   `buffered`, `show logging`), SNMP (communities with ACLs, location,
-  contact, traps), DNS (`ip name-server`, `ip host`, `show hosts`), LLDP,
-  CDP per interface.
+  contact, traps), DNS (`ip name-server`, `ip host`, `show hosts`; the lab's
+  server answers A, AAAA, CNAME, MX, NS and PTR), LLDP, CDP per interface.
 - **Layer 2 security**: DHCP snooping (trust, option 82, the binding table,
   a rogue server's offers dropped) and dynamic ARP inspection.
 - **Troubleshooting**: duplex mismatches (late collisions, CRC errors,
@@ -81,15 +102,19 @@ IOS's layouts. A command IOS has and netsim does not simulate says so.
 - **Logins**: `security passwords min-length`, `login block-for`.
 - **PCs**: a Windows command prompt: `ipconfig` (and `/renew`,
   `/release`), `ping`, `tracert`, `arp -a`, `nslookup`, `netsh` (IPv4,
-  IPv6, DNS servers), `ssh`, `telnet`, `curl`, Net-SNMP's `snmpget`,
+  IPv6, DNS servers), `nslookup -type=`, `ssh`, `scp`, `telnet`, `curl`, Net-SNMP's `snmpget`,
   `snmpwalk`, `snmpset`; a PC that serves syslog keeps `syslog.txt`.
 
 Cables can be moved while a lab runs: `netsim unplug DEV PORT` and
 `netsim plug DEV PORT DEV PORT`.
 
 Not simulated: EIGRP, RIP, BGP, IPv6 access lists, DHCPv6, GLBP,
-wireless controllers (none is configured in the CCNA). OSPFv3 keeps one
-path per prefix (no equal-cost pair), and VRRP has no object tracking.
+wireless controllers (none is configured in the CCNA), TFTP and FTP copies,
+packet captures, Linux and macOS clients. OSPFv3 keeps one path per prefix
+(no equal-cost pair), and VRRP has no object tracking. A switch with
+spanning tree off for a VLAN does not pass other switches' BPDUs through
+(real ones flood them), so turn it off on every switch of a loop to see a
+storm.
 
 ## A lab file
 
@@ -113,6 +138,22 @@ end
 `at X Y` places a device in the diagram (columns, rows). A `config`
 block is IOS configuration, typed in global configuration mode, until
 `end`.
+
+A PC can serve: `serve http,https,dns,ftp,ssh,scp,sftp,telnet,tftp,syslog,
+ntp,smtp,tacacs,radius,tcp/N,udp/N`. More lines for servers:
+
+```
+record www.example.com CNAME web.example.com    # the DNS server's zone:
+record web.example.com A 10.3.3.80              # A, AAAA, CNAME, NS, PTR,
+record example.com MX 10 mail.example.com       # and MX with a preference
+aaa SRV1 key S3cret                             # TACACS+/RADIUS shared key
+aaa SRV1 user netadmin Adm1nPass 15             # a user and its privilege
+account SRV1 backup Backup123                   # an ssh/scp/sftp login
+file PC1 notes.txt                              # an empty file to start
+```
+
+Every device is in the zone already, by its lab name and hostname (A from
+its first IPv4 address, AAAA from its first global IPv6 one, PTR back).
 
 ## Build
 

@@ -583,13 +583,16 @@ void pc_run_line(Session *s, const char *line)
     } else if (!strcasecmp(t[0], "telnet")) {
         tcp_open(s, n > 1 ? t[1] : NULL, n > 2 ? atoi(t[2]) : 23);
     } else if (!strcasecmp(t[0], "nslookup")) {
-        if (n < 2)
-            out(s, "Usage: nslookup NAME\n");
-        else
-            pc_nslookup(s, t[1]);
+        pc_nslookup(s, n, t);
+    } else if (!strcasecmp(t[0], "dir")) {
+        pc_dir(s);
+    } else if (!strcasecmp(t[0], "scp") || !strcasecmp(t[0], "scp.exe")) {
+        pc_scp(s, t, n);
     } else if (!strcasecmp(t[0], "type") || !strcasecmp(t[0], "more")) {
         if (n > 1 && !strcasecmp(t[1], "syslog.txt"))
             pc_type_syslog(s);
+        else if (n > 1 && pc_type_file(s, t[1]))
+            ;
         else
             out(s, "The system cannot find the file specified.\n");
     } else if (!strcasecmp(t[0], "snmpget") || !strcasecmp(t[0], "snmpwalk") || !strcasecmp(t[0], "snmpset")) {

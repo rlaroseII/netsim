@@ -1378,6 +1378,15 @@ void cli_answer(Session *s, const char *a)
     case ASK_SSH_PASS:
         remote_answer(s, what, a);
         break;
+    case ASK_XF_HOST:
+    case ASK_XF_USER:
+    case ASK_XF_SRC:
+    case ASK_XF_DST:
+    case ASK_XF_PASS:
+    case ASK_XF_FLASHSRC:
+    case ASK_XF_PCPASS:
+        xfer_answer(s, what, a);
+        break;
     case ASK_PASSWORD_LOGIN:
         if (d->con.password && !strcmp(d->con.password, a)) {
             s->logged_in = 1;
@@ -1488,9 +1497,10 @@ void cli_answer(Session *s, const char *a)
 
 #define IFS (MODE(M_IF) | MODE(M_SUBIF) | MODE(M_RANGE))
 #define IF1 (MODE(M_IF) | MODE(M_SUBIF))      /* one interface (not a range) */
-#define CFGS (CONF | IFS | MODE(M_LINE) | MODE(M_VLAN) | MODE(M_ROUTER) | MODE(M_ROUTER6) | MODE(M_ACL_STD) | MODE(M_ACL_EXT) | MODE(M_DHCP))
+#define CFGS (CONF | IFS | MODE(M_LINE) | MODE(M_VLAN) | MODE(M_ROUTER) | MODE(M_ROUTER6) | MODE(M_RAGUARD) | MODE(M_TACSRV) | MODE(M_RADSRV) | MODE(M_ACL_STD) | MODE(M_ACL_EXT) | MODE(M_DHCP))
 #define RTRM MODE(M_ROUTER)
 #define RTR6 MODE(M_ROUTER6)
+#define RAG MODE(M_RAGUARD)
 
 const Cmd CMDS[] = {
     /* exec */
@@ -1529,6 +1539,21 @@ const Cmd CMDS[] = {
     { PRIV, 0, "configure terminal", "Enter configuration mode|Configure from the terminal", c_conf_t, 0 },
     { PRIV, 0, "configure", "Enter configuration mode", c_conf, F_HIDDEN },
     { PRIV, 0, "copy running-config startup-config", "Copy from one file to another|Copy from current system configuration|Copy to startup configuration", c_copy_rs, 0 },
+    { PRIV, 0, "copy running-config scp:", "Copy from one file to another|Copy from current system configuration|Copy to scp: file system", c_copy_xfer, 0 },
+    { PRIV, 0, "copy running-config sftp:", "Copy from one file to another|Copy from current system configuration|Copy to sftp: file system", c_copy_xfer, 0 },
+    { PRIV, 0, "copy startup-config scp:", "Copy from one file to another|Copy from startup configuration|Copy to scp: file system", c_copy_xfer, 0 },
+    { PRIV, 0, "copy startup-config sftp:", "Copy from one file to another|Copy from startup configuration|Copy to sftp: file system", c_copy_xfer, 0 },
+    { PRIV, 0, "copy flash: scp:", "Copy from one file to another|Copy from flash: file system|Copy to scp: file system", c_copy_xfer, 0 },
+    { PRIV, 0, "copy flash: sftp:", "Copy from one file to another|Copy from flash: file system|Copy to sftp: file system", c_copy_xfer, 0 },
+    { PRIV, 0, "copy scp: running-config", "Copy from one file to another|Copy from scp: file system|Update (merge with) current system configuration", c_copy_xfer, 0 },
+    { PRIV, 0, "copy scp: startup-config", "Copy from one file to another|Copy from scp: file system|Copy to startup configuration", c_copy_xfer, 0 },
+    { PRIV, 0, "copy scp: flash:", "Copy from one file to another|Copy from scp: file system|Copy to flash: file system", c_copy_xfer, 0 },
+    { PRIV, 0, "copy sftp: running-config", "Copy from one file to another|Copy from sftp: file system|Update (merge with) current system configuration", c_copy_xfer, 0 },
+    { PRIV, 0, "copy sftp: startup-config", "Copy from one file to another|Copy from sftp: file system|Copy to startup configuration", c_copy_xfer, 0 },
+    { PRIV, 0, "copy sftp: flash:", "Copy from one file to another|Copy from sftp: file system|Copy to flash: file system", c_copy_xfer, 0 },
+    { CONF, 0, "ip scp server enable", "Global IP configuration subcommands|Scp commands|Configure SCP server|Enable scp server", c_scp_server, F_NO },
+    { PRIV, 0, "dir", "List files on a filesystem", sh_flash, 0 },
+    { PRIV, 0, "dir flash:", "List files on a filesystem|Directory or file name", sh_flash, 0 },
     { PRIV, 0, "copy startup-config running-config", "Copy from one file to another|Copy from startup configuration|Update (merge with) current system configuration", c_copy_sr, 0 },
     { PRIV, 0, "write", "Write running configuration to memory, network, or terminal", c_write, 0 },
     { PRIV, 0, "write memory", "Write running configuration to memory, network, or terminal|Write to NV memory", c_write, 0 },
@@ -1598,6 +1623,17 @@ const Cmd CMDS[] = {
     { RTR6, 0, "passive-interface IF", "Suppress routing updates on an interface|", c_v6_passive, F_NO },
     { RTR6, 0, "passive-interface default", "Suppress routing updates on an interface|Suppress routing updates on all interfaces", c_v6_passive, F_NO },
     { RTR6, 0, "exit", "Exit from routing protocol configuration mode", c_exit, 0 },
+    { CONF, SWI, "ipv6 nd raguard policy WORD", "IPv6 configuration commands|IPv6 interface Neighbor Discovery subcommands|RA_Guard Configuration Commands|Configure a policy|Policy name (\"default\" reserved for the default policy)", c_ragp, F_NO },
+    { RAG, 0, "device-role host", "Sets the role of the device attached to the port|Attached device is a host", c_ragp_role, F_NO },
+    { RAG, 0, "device-role router", "Sets the role of the device attached to the port|Attached device is a router", c_ragp_role, F_NO },
+    { RAG, 0, "device-role", "", c_ragp_role, F_ONLY_NO | F_HIDDEN },
+    { RAG, 0, "exit", "Exit from RA guard policy configuration mode", c_exit, 0 },
+    { IFS, SWI, "ipv6 nd raguard attach-policy", "IPv6 interface subcommands|IPv6 interface Neighbor Discovery subcommands|RA_Guard Configuration Commands|Apply a policy to feature", c_raguard_if, F_NO },
+    { IFS, SWI, "ipv6 nd raguard attach-policy WORD", "IPv6 interface subcommands|IPv6 interface Neighbor Discovery subcommands|RA_Guard Configuration Commands|Apply a policy to feature|policy name for the feature", c_raguard_if, F_NO },
+    { IF1, RTR, "ipv6 nd router-preference WORD", "IPv6 interface subcommands|IPv6 interface Neighbor Discovery subcommands|Set default router preference value|High, Medium or Low", c_ra_pref, F_NO },
+    { IF1, RTR, "ipv6 nd router-preference", "", c_ra_pref, F_ONLY_NO | F_HIDDEN },
+    { EXEC, SWI, "show ipv6 nd raguard policy", "Show running system information|IPv6 information|IPv6 Neighbor Discovery|RA guard|Policies", sh_raguard, 0 },
+    { EXEC, SWI, "show ipv6 nd raguard policy WORD", "Show running system information|IPv6 information|IPv6 Neighbor Discovery|RA guard|Policies|policy name", sh_raguard, 0 },
     { IFS, RTR, "ipv6 ospf <1-65535> area <0-4294967295>", "IPv6 interface subcommands|OSPF interface commands|Process ID|Set the OSPF area ID|OSPF area ID as a decimal value", c_v6_ospf_if, F_NO },
     { IFS, RTR, "ipv6 ospf cost <1-65535>", "IPv6 interface subcommands|OSPF interface commands|Interface cost|Cost", c_v6_ospf_if, F_NO },
     { IFS, RTR, "ipv6 ospf priority <0-255>", "IPv6 interface subcommands|OSPF interface commands|Router priority|Priority", c_v6_ospf_if, F_NO },
@@ -1605,6 +1641,7 @@ const Cmd CMDS[] = {
     { EXEC, SWI, "show ip dhcp snooping", "Show running system information|IP information|Show items in the DHCP database|DHCP snooping", sh_snoop, 0 },
     { EXEC, SWI, "show ip dhcp snooping binding", "Show running system information|IP information|Show items in the DHCP database|DHCP snooping|DHCP snooping binding table", sh_snoop, 0 },
     { EXEC, SWI, "show ip arp inspection", "Show running system information|IP information|ARP|Show ARP Inspection", sh_dai, 0 },
+    { EXEC, RTR, "show flash:", "Show running system information|display information about flash: file system", sh_flash, 0 },
     { EXEC, SWI, "show flash:", "Show running system information|display information about flash: file system", sh_flash, 0 },
 
     /* global configuration */
@@ -1726,7 +1763,39 @@ const Cmd CMDS[] = {
     { CONF, 0, "service LINE", "", c_ignore, F_HIDDEN | F_NO },
     { CONF, 0, "boot-start-marker", "", c_ignore, F_HIDDEN },
     { CONF, 0, "boot-end-marker", "", c_ignore, F_HIDDEN },
-    { CONF, 0, "aaa new-model", "", c_ignore, F_HIDDEN | F_NO },
+    { CONF, 0, "aaa new-model", "Authentication, Authorization and Accounting.|Enable NEW access control commands and functions.(Disables OLD commands.)", c_aaa_new, F_NO },
+    { CONF, 0, "aaa session-id common", "", c_ignore, F_HIDDEN | F_NO },
+    { CONF, 0, "aaa authentication login WORD LINE", "Authentication, Authorization and Accounting.|Authentication configurations parameters.|Set authentication lists for logins.|Named authentication list (default: the default list)|group tacacs+, group radius, group NAME, local, none", c_aaa_authen, F_NO },
+    { CONF, 0, "aaa authentication login WORD", "", c_aaa_authen, F_ONLY_NO | F_HIDDEN },
+    { CONF, 0, "aaa authorization exec default LINE", "Authentication, Authorization and Accounting.|Authorization configurations parameters.|For starting an exec (shell).|The default authorization list.|group tacacs+, group radius, group NAME, local, none", c_aaa_author, F_NO },
+    { CONF, 0, "aaa authorization exec default", "", c_aaa_author, F_ONLY_NO | F_HIDDEN },
+    { CONF, 0, "aaa accounting LINE", "Authentication, Authorization and Accounting.|Accounting configurations parameters.|exec|commands LEVEL ... start-stop group tacacs+", c_aaa_acct, F_NO },
+    { CONF, 0, "aaa accounting", "", c_aaa_acct, F_ONLY_NO | F_HIDDEN },
+    { CONF, 0, "tacacs server WORD", "TACACS+ server configuration|Server configuration|Name for the tacacs server configuration", c_aaa_server, F_NO },
+    { CONF, 0, "radius server WORD", "RADIUS server configuration|Server configuration|Name for the radius server configuration", c_aaa_server, F_NO },
+    { MODE(M_TACSRV) | MODE(M_RADSRV), 0, "address ipv4 A.B.C.D", "Address configuration|IPv4 address|IPv4 address of the server", c_aaa_srv_addr, F_NO },
+    { MODE(M_RADSRV), 0, "address ipv4 A.B.C.D auth-port <0-65535> acct-port <0-65535>", "Address configuration|IPv4 address|IPv4 address of the server|UDP port for RADIUS authentication server (default is 1812)|Port number|UDP port for RADIUS accounting server (default is 1813)|Port number", c_aaa_srv_addr, F_NO },
+    { MODE(M_TACSRV) | MODE(M_RADSRV), 0, "address", "", c_aaa_srv_addr, F_ONLY_NO | F_HIDDEN },
+    { MODE(M_TACSRV) | MODE(M_RADSRV), 0, "key WORD", "Per-server encryption key|The UNENCRYPTED (cleartext) server key", c_aaa_srv_key, F_NO },
+    { MODE(M_TACSRV) | MODE(M_RADSRV), 0, "key 0 WORD", "Per-server encryption key|Specifies an UNENCRYPTED key will follow|The UNENCRYPTED (cleartext) server key", c_aaa_srv_key, F_NO },
+    { MODE(M_TACSRV) | MODE(M_RADSRV), 0, "key 7 WORD", "Per-server encryption key|Specifies HIDDEN key will follow|The HIDDEN server key", c_aaa_srv_key, F_NO },
+    { MODE(M_TACSRV) | MODE(M_RADSRV), 0, "key", "", c_aaa_srv_key, F_ONLY_NO | F_HIDDEN },
+    { MODE(M_TACSRV) | MODE(M_RADSRV), 0, "exit", "Exit from server configuration mode", c_exit, 0 },
+    { CONF, 0, "tacacs-server host A.B.C.D", "Modify TACACS query parameters|Specify a TACACS server|IP address of TACACS server", c_aaa_legacy_host, F_NO },
+    { CONF, 0, "tacacs-server host A.B.C.D key WORD", "Modify TACACS query parameters|Specify a TACACS server|IP address of TACACS server|per-server encryption key (overrides default)|The UNENCRYPTED (cleartext) server key", c_aaa_legacy_host, F_NO },
+    { CONF, 0, "tacacs-server key WORD", "Modify TACACS query parameters|Set TACACS+ encryption key.|The UNENCRYPTED (cleartext) server key", c_aaa_legacy_key, F_NO },
+    { CONF, 0, "tacacs-server key", "", c_aaa_legacy_key, F_ONLY_NO | F_HIDDEN },
+    { CONF, 0, "radius-server host A.B.C.D", "Modify RADIUS query parameters|Specify a RADIUS server|IP address of RADIUS server", c_aaa_legacy_host, F_NO },
+    { CONF, 0, "radius-server host A.B.C.D key WORD", "Modify RADIUS query parameters|Specify a RADIUS server|IP address of RADIUS server|per-server encryption key (overrides default)|The UNENCRYPTED (cleartext) server key", c_aaa_legacy_host, F_NO },
+    { CONF, 0, "radius-server host A.B.C.D auth-port <0-65535> acct-port <0-65535> key WORD", "Modify RADIUS query parameters|Specify a RADIUS server|IP address of RADIUS server|UDP port for RADIUS authentication server (default is 1645)|Port number|UDP port for RADIUS accounting server (default is 1646)|Port number|per-server encryption key (overrides default)|The UNENCRYPTED (cleartext) server key", c_aaa_legacy_host, F_NO },
+    { CONF, 0, "radius-server key WORD", "Modify RADIUS query parameters|Encryption key shared with the radius servers|The UNENCRYPTED (cleartext) shared key", c_aaa_legacy_key, F_NO },
+    { CONF, 0, "radius-server key", "", c_aaa_legacy_key, F_ONLY_NO | F_HIDDEN },
+    { MODE(M_LINE), 0, "login authentication WORD", "Enable password checking|Authentication parameters.|Use an authentication list with this name (default: the default list)", c_login_authen, F_NO },
+    { MODE(M_LINE), 0, "login authentication", "", c_login_authen, F_ONLY_NO | F_HIDDEN },
+    { PRIV, 0, "test aaa group WORD WORD WORD", "Test subsystems|AAA subsystem|AAA server group|tacacs+, radius, or a server's name|User name|Password", c_test_aaa, 0 },
+    { PRIV, 0, "test aaa group WORD WORD WORD legacy", "Test subsystems|AAA subsystem|AAA server group|tacacs+, radius, or a server's name|User name|Password|Test the legacy way", c_test_aaa, 0 },
+    { PRIV, 0, "test aaa group WORD WORD WORD new-code", "Test subsystems|AAA subsystem|AAA server group|tacacs+, radius, or a server's name|User name|Password|Code path for new AAA", c_test_aaa, 0 },
+    { EXEC, 0, "show aaa servers", "Show running system information|Show AAA values|All AAA servers as seen by the AAA Server MIB", sh_aaa_servers, 0 },
     { CONF, 0, "ip cef", "", c_ignore, F_HIDDEN | F_NO },
     { CONF, 0, "ipv6 cef", "", c_ignore, F_HIDDEN | F_NO },
     { CONF, RTR, "ipv6 unicast-routing", "Global IPv6 configuration commands|Enable unicast routing", c_v6_routing, F_NO },
@@ -1830,6 +1899,8 @@ const Cmd CMDS[] = {
     { CONF, SWI, "spanning-tree vlan WORD root primary", "Spanning Tree Subsystem|VLAN Switch Spanning Tree|vlan range, example: 1,3-5,7,9-11|Configure switch as root|Configure this switch as primary root for this spanning tree", c_stp_prio, F_NO },
     { CONF, SWI, "spanning-tree vlan WORD root secondary", "Spanning Tree Subsystem|VLAN Switch Spanning Tree|vlan range, example: 1,3-5,7,9-11|Configure switch as root|Configure switch as secondary root", c_stp_prio, F_NO },
     { CONF, SWI, "spanning-tree vlan WORD priority", "", c_stp_prio, F_ONLY_NO | F_HIDDEN },
+    { CONF, SWI, "spanning-tree loopguard default", "Spanning Tree Subsystem|Spanning tree loopguard options|Enable loopguard by default on all ports", c_stp_default, F_NO },
+    { CONF, SWI, "spanning-tree vlan WORD", "Spanning Tree Subsystem|VLAN Switch Spanning Tree|vlan range, example: 1,3-5,7,9-11", c_stp_vlan, F_NO },
     { CONF, SWI, "spanning-tree portfast default", "Spanning Tree Subsystem|Spanning tree portfast options|Enable portfast by default on all access ports", c_stp_default, F_NO },
     { CONF, SWI, "spanning-tree portfast bpduguard default", "Spanning Tree Subsystem|Spanning tree portfast options|Enable portfast bpdu guard on this switch|Enable bdpu guard by default on all portfast ports", c_stp_default, F_NO },
     { CONF, SWI, "spanning-tree extend system-id", "Spanning Tree Subsystem|Spanning Tree 802.1t extensions|Extend 802.1D Bridge ID with VLAN ID", c_ignore, 0 },
@@ -1838,12 +1909,27 @@ const Cmd CMDS[] = {
     { IFS, SWI, "spanning-tree bpduguard enable", "Spanning Tree Subsystem|Don't accept BPDUs on this interface|Enable BPDU guard for this interface", c_stp_if, F_NO },
     { IFS, SWI, "spanning-tree bpduguard disable", "Spanning Tree Subsystem|Don't accept BPDUs on this interface|Disable BPDU guard for this interface", c_stp_if, 0 },
     { IFS, SWI, "spanning-tree bpduguard", "", c_stp_if, F_ONLY_NO | F_HIDDEN },
+    { IFS, SWI, "spanning-tree guard root", "Spanning Tree Subsystem|Change an interface's spanning tree guard mode|Set guard mode to root guard on interface", c_stp_if, F_NO },
+    { IFS, SWI, "spanning-tree guard loop", "Spanning Tree Subsystem|Change an interface's spanning tree guard mode|Set guard mode to loop guard on interface", c_stp_if, F_NO },
+    { IFS, SWI, "spanning-tree guard none", "Spanning Tree Subsystem|Change an interface's spanning tree guard mode|Set guard mode to none", c_stp_if, F_NO },
+    { IFS, SWI, "spanning-tree guard", "", c_stp_if, F_ONLY_NO | F_HIDDEN },
+    { IFS, SWI, "spanning-tree bpdufilter enable", "Spanning Tree Subsystem|Don't send or receive BPDUs on this interface|Enable BPDU filtering for this interface", c_stp_if, F_NO },
+    { IFS, SWI, "spanning-tree bpdufilter disable", "Spanning Tree Subsystem|Don't send or receive BPDUs on this interface|Disable BPDU filtering for this interface", c_stp_if, 0 },
+    { IFS, SWI, "spanning-tree bpdufilter", "", c_stp_if, F_ONLY_NO | F_HIDDEN },
+    { IFS, SWI, "storm-control broadcast level WORD", "storm configuration|Broadcast address storm control|Set storm suppression level on this interface|Enter rising threshold (0.00-100.00 percent)", c_storm, F_NO },
+    { IFS, SWI, "storm-control broadcast", "", c_storm, F_ONLY_NO | F_HIDDEN },
+    { IFS, SWI, "storm-control action shutdown", "storm configuration|Action to take for storm-control|Shutdown this interface if a storm occurs", c_storm, F_NO },
+    { IFS, SWI, "storm-control action trap", "storm configuration|Action to take for storm-control|Send SNMP trap if a storm occurs", c_storm, F_NO },
+    { IFS, SWI, "storm-control action", "", c_storm, F_ONLY_NO | F_HIDDEN },
     { IFS, SWI, "spanning-tree cost <1-200000000>", "Spanning Tree Subsystem|Change an interface's spanning tree port path cost|port path cost", c_stp_if, F_NO },
     { IFS, SWI, "spanning-tree cost", "", c_stp_if, F_ONLY_NO | F_HIDDEN },
     { IFS, SWI, "spanning-tree port-priority <0-240>", "Spanning Tree Subsystem|Change an interface's spanning tree port priority|port priority in increments of 16", c_stp_if, F_NO },
     { IFS, SWI, "spanning-tree port-priority", "", c_stp_if, F_ONLY_NO | F_HIDDEN },
     { EXEC, SWI, "show spanning-tree", "Show running system information|Spanning tree topology", sh_stp, 0 },
     { EXEC, SWI, "show spanning-tree vlan <1-4094>", "Show running system information|Spanning tree topology|VLAN Switch Spanning Trees|vlan range, example: 1,3-5,7,9-11", sh_stp, 0 },
+    { EXEC, SWI, "show spanning-tree inconsistentports", "Show running system information|Spanning tree topology|Show inconsistent port states", sh_stp, 0 },
+    { EXEC, SWI, "show storm-control", "Show running system information|Show storm control configuration", sh_storm, 0 },
+    { EXEC, SWI, "show storm-control IF", "Show running system information|Show storm control configuration|", sh_storm, 0 },
     { EXEC, SWI, "show spanning-tree summary", "Show running system information|Spanning tree topology|Summary of port states", sh_stp, 0 },
 
     /* EtherChannel */
@@ -2031,7 +2117,6 @@ static const char *NOSIM[] = {
     "P||cd|Change current directory",
     "P||clock|Manage the system clock",
     "P||debug|Debugging functions (see also 'undebug')",
-    "P||dir|List files on a filesystem",
     "P|R|delete|Delete a file",
     "P||format|Format a filesystem",
     "P||fsck|Fsck a filesystem",
@@ -2054,9 +2139,7 @@ static const char *NOSIM[] = {
     "P||which-route|Do OSI route table lookup and display results",
     "P||clear counters|Clear counters on one or all interfaces",
     "P||clear line|Reset a terminal line",
-    "P||copy flash:|Copy from flash: file system",
     "P||copy tftp:|Copy from tftp: file system",
-    "U||show aaa|Show AAA values",
     "U||show controllers|Interface controller status",
     "U||show debugging|State of each debugging option",
     "U||show dhcp|Dynamic Host Configuration Protocol status",
@@ -2071,7 +2154,6 @@ static const char *NOSIM[] = {
     "U||show ip bgp|BGP information",
     "U||show ip eigrp|IP-EIGRP show commands",
     "U||show ip rip|IP RIP show commands",
-    "C||aaa|Authentication, Authorization and Accounting.",
     "C||alias|Create command alias",
     "C||archive|Archive the configuration",
     "C||boot|Modify system boot parameters",
@@ -2098,7 +2180,6 @@ static const char *NOSIM[] = {
     "I||mtu|Set the interface Maximum Transmission Unit (MTU)",
     "I|R|standby|HSRP interface configuration commands",
     "I|R|vrrp|VRRP Interface configuration commands",
-    "I|S|storm-control|storm configuration",
     "I|S|mdix|Set Media Dependent Interface with Crossover",
     "I|R|ip admission|Apply Network Admission Control",
     "I||ip proxy-arp|Enable proxy ARP",

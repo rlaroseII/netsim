@@ -189,6 +189,17 @@ static void prefix_of(const uint8_t *a, int plen, uint8_t *out)
  * EUI-64, not Windows' random IDs, so the address can be worked out), and
  * the router's link-local address as its gateway.
  */
+/* a switch between the host and the router drops the router's RAs where they come in */
+static int ra_blocked(const Device *d, int i, int rdev, int rif)
+{
+    int sw[16], cp[16], sp[16], vl[16];
+    int n = l2_hops((Device *)d, i, rdev, rif, sw, cp, sp, vl, 16);
+    for (int k = 0; k < n; k++)
+        if (sp[k] >= 0 && raguard_drops(&LAB.devs[sw[k]], sp[k]))
+            return 1;
+    return 0;
+}
+
 int v6_slaac(const Device *d, int i, uint8_t addr[16], uint8_t gw[16])
 {
     const Iface *f = &d->ifs[i];
@@ -198,21 +209,28 @@ int v6_slaac(const Device *d, int i, uint8_t addr[16], uint8_t gw[16])
         return 0;
     int pd[64], pi[64];
     int np = segment_peers((Device *)d, i, pd, pi, 64);
+    int best = -2, got = 0;
     for (int k = 0; k < np; k++) {
         const Device *r = &LAB.devs[pd[k]];
         if (r->type != DEV_ROUTER || !r->v6_routing || !if_up(r, pi[k]))
             continue;
         const Iface *x = &r->ifs[pi[k]];
+        if (x->ra_pref <= best)
+            continue;           /* the host takes the most preferred router */
+        if (ra_blocked(d, i, pd[k], pi[k]))
+            continue;
         for (int a = 0; a < x->nv6; a++) {
             if (x->v6[a].plen != 64)
                 continue;
             prefix_of(x->v6[a].a, 64, addr);
             eui64(f->mac, addr + 8);
             v6_ll(r, pi[k], gw);
-            return 1;
+            best = x->ra_pref;
+            got = 1;
+            break;
         }
     }
-    return 0;
+    return got;
 }
 
 int v6_addrs(const Device *d, int i, uint8_t out[][16], int *plen, int max)

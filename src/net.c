@@ -233,6 +233,16 @@ static void arrive(Flood *f, int dev, int port, int tag, int parent)
     }
 }
 
+/* a broadcast storm in a VLAN it crosses: the frame is lost in it, nobody answers */
+static void drown(Flood *f)
+{
+    for (int k = 0; k < f->nn; k++)
+        if (f->n[k].endpoint == -1 && LAB.devs[f->n[k].dev].type == DEV_SWITCH && stp_storm(f->n[k].vlan)) {
+            f->nn = 1;
+            return;
+        }
+}
+
 /* everything a broadcast from interface i of d reaches */
 static void flood(Device *d, int i, Flood *f)
 {
@@ -253,6 +263,7 @@ static void flood(Device *d, int i, Flood *f)
             fl_push(f, (Node){ di, k, v, me, -2 });
             arrive(f, o->peer_dev, o->peer_if, t, f->nn - 1);
         }
+        drown(f);
         return;
     }
     int port = x->kind == IF_SUB ? x->parent : i;
@@ -265,6 +276,7 @@ static void flood(Device *d, int i, Flood *f)
     if (p->peer_dev < 0)
         return;
     arrive(f, p->peer_dev, p->peer_if, tag, 0);
+    drown(f);
 }
 
 int segment_peers(Device *d, int i, int *pdev, int *pif, int max)

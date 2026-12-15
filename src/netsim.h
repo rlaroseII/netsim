@@ -112,6 +112,12 @@ typedef struct {
     int stp_bpduguard;      /* 0 default, 1 enable, 2 disable */
     int stp_cost;           /* 0: from the speed */
     int stp_prio;           /* 128 */
+    int stp_guard;          /* spanning-tree guard: 0 none set, 1 root, 2 loop, 3 none */
+    int stp_bpdufilter;     /* 0 default, 1 enable, 2 disable */
+    /* storm control (broadcast) */
+    int storm_bc;           /* the level, in hundredths of a percent (0: none) */
+    int storm_action;       /* 0 filter (the default), 1 shutdown, 2 trap */
+    int storm_blocking;     /* filtering now: a storm reached it */
     /* EtherChannel: the group and how it was asked for */
     int chan;               /* 0: none */
     int chan_mode;          /* CH_ON, CH_ACTIVE, CH_PASSIVE, CH_DESIRABLE, CH_AUTO */
@@ -135,6 +141,8 @@ typedef struct {
     int nv6;
     int v6_enable;          /* ipv6 enable: a link-local address with no global one */
     int v6_auto;            /* ipv6 address autoconfig (SLAAC, from a router's RA) */
+    int ra_pref;            /* ipv6 nd router-preference: 0 Medium, 1 High, -1 Low */
+    char raguard[32];       /* ipv6 nd raguard attach-policy NAME ("default" for none named; "": off) */
     uint8_t v6_ll[16];      /* ipv6 address FE80::X link-local */
     int v6_ll_set;
     /* HSRP: standby groups */
@@ -299,6 +307,15 @@ typedef struct {
 } MacEntry;
 
 typedef struct {
+    char name[32];          /* "": tacacs-server host / radius-server host */
+    int radius;
+    uint32_t ip;
+    int auth_port, acct_port;
+    char key[64];
+    long req, ok, rej, timeout;
+} AaaSrv;
+
+typedef struct {
     char *password;
     int login;              /* 0 none, 1 login (password), 2 login local */
     int exec_timeout_min, exec_timeout_sec;
@@ -308,6 +325,7 @@ typedef struct {
     int pw_enc;             /* the password was encrypted (type 7 from now on) */
     char access_class[32];  /* access-class N in */
     int no_login;           /* no login: a vty logs in without asking */
+    char auth_list[32];     /* login authentication NAME (aaa new-model; "": default) */
 } Line;
 
 struct Device {
@@ -353,6 +371,8 @@ struct Device {
     int stp_rapid;
     unsigned short stp_vprio[MAX_VLAN + 1];     /* 0: 32768 */
     int stp_portfast_default, stp_bpduguard_default;
+    int stp_loopguard_default;
+    unsigned char stp_off[MAX_VLAN + 1];    /* no spanning-tree vlan N */
     Acl *acls;
     int nacl;
     NatStatic *nat_static;
@@ -377,6 +397,38 @@ struct Device {
         int priv;
     } users[8];
     int nusers;
+    /* AAA (aaa new-model): method lists and servers */
+    int aaa;
+    struct {
+        char name[32];      /* "default" or a list name */
+        char m[4][32];      /* methods: "group tacacs+", "group radius", "local", "none" */
+        int nm;
+    } aaa_login[4];
+    int naaa_login;
+    char aaa_author[4][32]; /* aaa authorization exec default METHODS */
+    int naaa_author;
+    char *aaa_acct;         /* aaa accounting ... (as typed) */
+    AaaSrv aaa_srv[4];
+    int naaa_srv;
+    char tacacs_key[64], radius_key[64];    /* tacacs-server key / radius-server key */
+    /* files: a PC's folder, a router's or switch's flash (what scp and sftp copy) */
+    struct {
+        char name[64];
+        char *data;
+    } files[16];
+    int nfiles;
+    int scp_server;         /* ip scp server enable */
+    struct {
+        char name[32], pw[32];
+    } accts[8];             /* a server PC's SSH/SCP/SFTP accounts (account lines in the lab file) */
+    int naccts;
+    /* a lab server PC: its TACACS+/RADIUS shared key and users (aaa lines in the lab file) */
+    char srv_key[64];
+    struct {
+        char name[32], pw[32];
+        int priv;
+    } srv_users[8];
+    int nsrv_users;
     DhcpPool *pools;
     int npools;
     DhcpExcl *excl;
@@ -442,6 +494,11 @@ struct Device {
     int snoop_opt82_off;    /* no ip dhcp snooping information option */
     int dai_vlans[16], ndai_vlans;
     struct {
+        char name[32];
+        int router;         /* device-role router (0: host, the default) */
+    } ragp[8];              /* ipv6 nd raguard policy NAME */
+    int nragp;
+    struct {
         uint8_t mac[6];
         uint32_t ip;
         int vlan, ifidx;
@@ -460,11 +517,22 @@ struct Device {
     time_t booted;
 };
 
+enum { RR_A = 1, RR_AAAA, RR_CNAME, RR_MX, RR_NS, RR_PTR };
+
+typedef struct {
+    char name[64];
+    int type;               /* RR_* */
+    int pref;               /* MX */
+    char value[64];         /* an address, or a name */
+} Record;
+
 typedef struct {
     char *name;
     char *file;
     Device *devs;
     int ndev;
+    Record *recs;           /* the lab DNS server's zone, beyond its devices: record lines */
+    int nrec;
     char *last_path;        /* the last ping's path, for the diagram: "R1 Gi0/0>SW1 Fa0/1>..." */
 } Lab;
 
@@ -542,7 +610,15 @@ int v6_addrs(const Device *d, int i, uint8_t out[][16], int *plen, int max);   /
 int v6_owns(const Device *d, const uint8_t a[16]);
 int v6_lookup(Device *d, const uint8_t dst[16], int *ifidx, uint8_t nh[16], int *has_nh);
 int v6_rib(const Device *d, Route6 *out, char *code, int max);
-int v6_slaac(const Device *d, int i, uint8_t addr[16], uint8_t gw[16]);  /* 1: an RA gave one */
+int v6_slaac(const Device *d, int i, uint8_t addr[16], uint8_t gw[16]);
+int raguard_drops(Device *sw, int port);    /* 1: RA guard drops router advertisements coming in on it */
+void raguard_text(Buf *b, const Device *d);
+void aaa_reset(Device *d);
+void files_free(Device *d);
+void aaa_text(Buf *b, const Device *d);
+void aaa_server_text(Buf *b, const Device *d);
+int aaa_login(Device *d, const char *list, const char *user, const char *pw, int *priv);   /* 1 in, 0 refused */
+void raguard_if_text(Buf *b, const Device *d, int i);  /* 1: an RA gave one */
 void net_ping6(Device *src, const uint8_t dst[16], PingResult *r);
 void net_trace6(Device *src, const uint8_t dst[16], PingResult *r, uint8_t hops[][16]);
 
@@ -593,7 +669,8 @@ int ec_carrier(Device *d, int i);           /* the port a bundle's frames leave 
 int ec_bundled(const Device *d, int i);     /* the member is in its bundle */
 int ec_po_up(const Device *d, int po);      /* a Port-channel interface: some member bundled */
 int psec_allow(Device *d, int i, const uint8_t *mac, int vlan);   /* port security: 1 let in */
-void stp_guards(void);                      /* BPDU guard: ports that hear a switch go err-disabled */
+void stp_guards(void);
+int stp_storm(int vlan);                    /* 1: a broadcast storm in that VLAN (a loop, nothing stops it) */                      /* BPDU guard: ports that hear a switch go err-disabled */
 
 /* dhcp.c */
 void dhcp_free_all(Device *d);
@@ -622,7 +699,7 @@ void mac_str(const uint8_t *m, char *buf);   /* 0c00.1a2b.3c4d */
 /* the CLI (cli.c) */
 enum {
     M_USER, M_PRIV, M_CONFIG, M_IF, M_SUBIF, M_RANGE, M_LINE, M_VLAN, M_ROUTER, M_ACL_STD, M_ACL_EXT,
-    M_DHCP, M_ROUTER6,
+    M_DHCP, M_ROUTER6, M_RAGUARD, M_TACSRV, M_RADSRV,
     M_NMODES
 };
 
@@ -638,6 +715,12 @@ struct Session {
     int cur_vlan;           /* M_VLAN */
     char cur_acl[32];       /* M_ACL_STD / M_ACL_EXT: the list */
     char cur_pool[32];      /* M_DHCP: the pool */
+    int cur_ragp;           /* M_RAGUARD: the policy */
+    int cur_srv;            /* M_TACSRV / M_RADSRV: the server */
+    int aaa_priv;           /* the level an AAA login gave */
+    /* copy ... scp:|sftp: as it is asked for */
+    int xf_sftp, xf_up, xf_what;    /* xf_what: 0 running-config, 1 startup-config, 2 flash */
+    char xf_host[64], xf_user[64], xf_rfile[80], xf_lfile[80];
     int script;             /* netsim exec: no prompts, no paging, privileged */
     int pc;                 /* a PC's command prompt */
     /* the line being typed */
