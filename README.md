@@ -112,9 +112,11 @@ Not simulated: EIGRP, RIP, BGP, IPv6 access lists, DHCPv6, GLBP,
 wireless controllers (none is configured in the CCNA), TFTP and FTP copies,
 packet captures, Linux and macOS clients. OSPFv3 keeps one path per prefix
 (no equal-cost pair), and VRRP has no object tracking. A switch with
-spanning tree off for a VLAN does not pass other switches' BPDUs through
-(real ones flood them), so turn it off on every switch of a loop to see a
-storm.
+spanning tree off for a VLAN floods the BPDUs it gets, as real ones do, so
+the switches around it still see each other (and one that hears its own
+BPDUs back blocks a backup port); where several switches meet through one
+with it off, each port pairs with the nearest it hears, with no roles for a
+shared segment.
 
 ## A lab file
 
