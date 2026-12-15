@@ -1949,6 +1949,9 @@ class Scp(unittest.TestCase):
         self.assertIn('r1-sftp.cfg', ex('SRV1', 'dir'))
         out = ex('R1', 'copy sftp: flash:', '10.0.0.100', 'backup', 'r1-sftp.cfg', '', 'Backup123')
         self.assertIn('r1-sftp.cfg', ex('R1', 'show flash:'))
+        ex('R1', 'conf t', 'hostname OTHER', 'end')
+        self.assertIn('bytes copied', ex('R1', 'copy flash: running-config', 'r1-sftp.cfg', ''))
+        self.assertIn('hostname R1\n', ex('R1', 'show running-config'))
         self.assertIn('No such file or directory',
                       ex('R1', 'copy scp: flash:', '10.0.0.100', 'backup', 'missing.cfg', '', 'Backup123'))
         self.assertIn('Timed out', ex('R1', 'copy running-config scp:', '10.0.0.99', 'backup', '', 'x'))

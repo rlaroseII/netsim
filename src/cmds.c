@@ -1385,6 +1385,8 @@ void cli_answer(Session *s, const char *a)
     case ASK_XF_PASS:
     case ASK_XF_FLASHSRC:
     case ASK_XF_PCPASS:
+    case ASK_XF_LOCALSRC:
+    case ASK_XF_LOCALDST:
         xfer_answer(s, what, a);
         break;
     case ASK_PASSWORD_LOGIN:
@@ -1545,6 +1547,8 @@ const Cmd CMDS[] = {
     { PRIV, 0, "copy startup-config sftp:", "Copy from one file to another|Copy from startup configuration|Copy to sftp: file system", c_copy_xfer, 0 },
     { PRIV, 0, "copy flash: scp:", "Copy from one file to another|Copy from flash: file system|Copy to scp: file system", c_copy_xfer, 0 },
     { PRIV, 0, "copy flash: sftp:", "Copy from one file to another|Copy from flash: file system|Copy to sftp: file system", c_copy_xfer, 0 },
+    { PRIV, 0, "copy flash: running-config", "Copy from one file to another|Copy from flash: file system|Update (merge with) current system configuration", c_copy_xfer, 0 },
+    { PRIV, 0, "copy flash: startup-config", "Copy from one file to another|Copy from flash: file system|Copy to startup configuration", c_copy_xfer, 0 },
     { PRIV, 0, "copy scp: running-config", "Copy from one file to another|Copy from scp: file system|Update (merge with) current system configuration", c_copy_xfer, 0 },
     { PRIV, 0, "copy scp: startup-config", "Copy from one file to another|Copy from scp: file system|Copy to startup configuration", c_copy_xfer, 0 },
     { PRIV, 0, "copy scp: flash:", "Copy from one file to another|Copy from scp: file system|Copy to flash: file system", c_copy_xfer, 0 },

@@ -178,6 +178,12 @@ int c_copy_xfer(Session *s, char **v, int n, int neg)
     s->xf_sftp = !strncmp(proto, "sftp", 4);
     s->xf_what = !strncmp(local, "running", 7) ? 0 : !strncmp(local, "startup", 7) ? 1 : 2;
     s->xf_host[0] = s->xf_user[0] = s->xf_rfile[0] = s->xf_lfile[0] = '\0';
+    if (!strncmp(a, "flash", 5) && strncmp(b, "scp", 3) && strncmp(b, "sftp", 4)) {
+        /* copy flash: running-config|startup-config */
+        s->xf_what = !strncmp(b, "running", 7) ? 0 : 1;
+        ask(s, ASK_XF_LOCALSRC, "Source filename []? ");
+        return 0;
+    }
     if (s->xf_up && s->xf_what == 2) {
         ask(s, ASK_XF_FLASHSRC, "Source filename []? ");
         return 0;
@@ -316,6 +322,28 @@ void xfer_answer(Session *s, int what, const char *a)
     case ASK_XF_PCPASS:
         pc_scp_finish(s, a);
         return;
+    case ASK_XF_LOCALSRC:
+        if (!*a || file_find(d, bare(a)) < 0) {
+            outf(s, "%%Error opening flash:%s (No such file or directory)\n", bare(a));
+            return;
+        }
+        snprintf(s->xf_lfile, sizeof s->xf_lfile, "%s", bare(a));
+        snprintf(def, sizeof def, "Destination filename [%s]? ", s->xf_what ? "startup-config" : "running-config");
+        ask(s, ASK_XF_LOCALDST, def);
+        return;
+    case ASK_XF_LOCALDST: {
+        const char *data = d->files[file_find(d, s->xf_lfile)].data;
+        if (s->xf_what == 0) {
+            cli_apply_config(d, data);
+            d->config_changed = 1;
+        } else {
+            free(d->startup);
+            d->startup = xstrdup(data);
+        }
+        lab_changed();
+        outf(s, "%zu bytes copied in 0.124 secs (%zu bytes/sec)\n", strlen(data), strlen(data) * 8);
+        return;
+    }
     }
 }
 
