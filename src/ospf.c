@@ -638,3 +638,30 @@ int ospf_routes(const Device *dd, Route *out, int max)
     free(nodes);
     return n;
 }
+
+/* the hello interface i sends, if it sends one (enabled, not passive, up) */
+int ospf_hello(Device *d, int i, HelloInfo *h)
+{
+    long area;
+    const Iface *f = &d->ifs[i];
+    if (!ospf_enabled_if(d, i, &area) || passive(d, i) || !if_up(d, i) || f->kind == IF_LOOP || !ospf_rid(d))
+        return 0;
+    memset(h, 0, sizeof *h);
+    h->rid = ospf_rid(d);
+    h->area = (uint32_t)area;
+    h->mask = f->mask;
+    h->hello = f->ospf_hello ? f->ospf_hello : 10;
+    h->dead = f->ospf_dead ? f->ospf_dead : 4 * h->hello;
+    h->prio = f->ospf_prio;
+    h->p2p = f->ospf_p2p;
+    uint32_t dr, bdr;
+    int r = ospf_role(d, i, &dr, &h->dr, &bdr, &h->bdr);
+    if (r < 0 || h->p2p)
+        h->dr = h->bdr = 0;
+    OspfNbr nb[128];
+    int n = ospf_neighbors(nb, 128), di = dev_index(d);
+    for (int k = 0; k < n && h->nn < 16; k++)
+        if (nb[k].dev == di && nb[k].ifidx == i)
+            h->nbr[h->nn++] = nb[k].nrid;
+    return 1;
+}

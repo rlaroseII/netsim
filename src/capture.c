@@ -24,6 +24,7 @@
 #include <unistd.h>
 
 CapCtx capx;
+Cap6 cap6;
 int cap_hold;
 extern int net_quiet;
 
@@ -43,7 +44,10 @@ typedef struct {
     int running;
     Frame *f;
     int n, cap;
-    double t0, last;        /* t0: wall clock at start */
+    double t0, last;        /* t0: wall clock at start; last: the last frame sent by a command */
+    double gen;             /* the timers' frames are in up to here (seconds since start) */
+    double stopped;         /* when it stopped (seconds since start) */
+    int unsorted;
     long serial;            /* the order captures were started */
 } Capture;
 
@@ -102,18 +106,13 @@ void cap_payload_clear(void)
     capx.tcp_len = 0;
 }
 
-void cap_record(const CapPt *pts, int n, const uint8_t *frame, int len)
+/* a frame into c's buffer at time t: padded to Ethernet's minimum, tagged if the wire tags it */
+static void add_frame(Capture *c, double t, int out, int tag, const uint8_t *frame, int len)
 {
-    if (!cap_on())
+    if (c->n >= MAXFRAMES)
         return;
-    double now = wall();
-    for (int p = 0; p < n; p++)
-        for (int k = 0; k < NCAP; k++) {
-            Capture *c = &C[k];
-            if (!c->used || !c->running || c->dev != pts[p].dev || c->port != pts[p].port ||
-                !(c->dirs & (pts[p].out ? 2 : 1)) || c->n >= MAXFRAMES)
-                continue;
-            int tag = pts[p].tag;
+    {
+        {
             int body = len < 60 ? 60 : len;     /* padded to the 60-byte minimum */
             int total = body + (tag ? 4 : 0);
             uint8_t *b = xmalloc((size_t)total);
@@ -132,11 +131,84 @@ void cap_record(const CapPt *pts, int n, const uint8_t *frame, int len)
                 c->cap = c->cap ? c->cap * 2 : 64;
                 c->f = xrealloc(c->f, (size_t)c->cap * sizeof *c->f);
             }
+            c->f[c->n++] = (Frame){ t, total, out, b };
+        }
+    }
+}
+
+static void emit_timer(void *ctx, double t, const CapPt *pt, const uint8_t *fr, int len)
+{
+    Capture *c = ctx;
+    if (c->dirs & (pt->out ? 2 : 1)) {
+        add_frame(c, t, pt->out, pt->tag, fr, len);
+        c->unsorted = 1;
+    }
+}
+
+/* the timers' frames from where c left off up to `upto` (seconds since it started) */
+static void catch_up(Capture *c, double upto)
+{
+    if (!c->used || c->port < 0 || upto <= c->gen)
+        return;
+    cap_periodic(c->dev, c->port, c->gen, upto, emit_timer, c);
+    c->gen = upto;
+}
+
+/* bring c up to now (or to when it stopped), in time order */
+static void settle(Capture *c)
+{
+    if (!c->used || c->port < 0)
+        return;
+    catch_up(c, c->running ? wall() - c->t0 : c->stopped);
+    if (c->unsorted) {
+        /* stable: equal times keep their order (the index rides in an int beside each frame) */
+        typedef struct { Frame f; int i; } Ix;
+        Ix *v = xmalloc((size_t)c->n * sizeof *v);
+        for (int i = 0; i < c->n; i++)
+            v[i] = (Ix){ c->f[i], i };
+        for (int i = 1; i < c->n; i++) {    /* insertion: the timers' frames are few and nearly in place */
+            Ix x = v[i];
+            int j = i - 1;
+            while (j >= 0 && v[j].f.t > x.f.t) {
+                v[j + 1] = v[j];
+                j--;
+            }
+            v[j + 1] = x;
+        }
+        for (int i = 0; i < c->n; i++)
+            c->f[i] = v[i].f;
+        free(v);
+        c->unsorted = 0;
+    }
+}
+
+static void stop_cap(Capture *c)
+{
+    settle(c);
+    c->stopped = wall() - c->t0;
+    catch_up(c, c->stopped);
+    settle(c);
+    c->running = 0;
+}
+
+void cap_record(const CapPt *pts, int n, const uint8_t *frame, int len)
+{
+    if (!cap_on())
+        return;
+    double now = wall();
+    for (int p = 0; p < n; p++)
+        for (int k = 0; k < NCAP; k++) {
+            Capture *c = &C[k];
+            if (!c->used || !c->running || c->dev != pts[p].dev || c->port != pts[p].port ||
+                !(c->dirs & (pts[p].out ? 2 : 1)) || c->n >= MAXFRAMES)
+                continue;
             double t = now - c->t0;
             if (c->n && t <= c->last)
                 t = c->last + 0.000041;     /* the next hop, a moment later */
             c->last = t;
-            c->f[c->n++] = (Frame){ t, total, pts[p].out, b };
+            if (t - c->gen >= 1.0)
+                catch_up(c, t);             /* (now and then, so a long capture keeps its hellos) */
+            add_frame(c, t, pts[p].out, pts[p].tag, frame, len);
         }
 }
 
@@ -336,6 +408,76 @@ int cap_new_id(void)
 {
     ip_id = (ip_id + 1) & 0xffff;
     return ip_id;
+}
+
+/* an IPv6 packet; the checksum of ICMPv6, UDP or OSPFv3 filled in over the pseudo-header */
+int cap_ip6_frame(uint8_t *b, const uint8_t *dmac, const uint8_t *smac, const uint8_t src[16], const uint8_t dst[16],
+                  int hlim, int nh, const uint8_t *pl, int plen, int tclass)
+{
+    int at = eth(b, dmac, smac, 0x86dd);
+    uint8_t *h = b + at;
+    put32(h, 0x60000000u | (uint32_t)tclass << 20);
+    put16(h + 4, (unsigned)plen);
+    h[6] = (uint8_t)nh;
+    h[7] = (uint8_t)(hlim < 0 ? 0 : hlim > 255 ? 255 : hlim);
+    memcpy(h + 8, src, 16);
+    memcpy(h + 24, dst, 16);
+    uint8_t *p = h + 40;
+    memcpy(p, pl, (size_t)plen);
+    int cs = nh == 58 ? 2 : nh == 17 ? 6 : nh == 89 ? 12 : -1;
+    if (cs >= 0) {
+        put16(p + cs, 0);
+        uint8_t ph[40];
+        memcpy(ph, src, 16);
+        memcpy(ph + 16, dst, 16);
+        put32(ph + 32, (uint32_t)plen);
+        put32(ph + 36, (uint32_t)nh);
+        unsigned c = fold(sum(p, plen, sum(ph, 40, 0)));
+        put16(p + cs, nh == 17 && !c ? 0xffff : c);
+    }
+    return at + 40 + plen;
+}
+
+/* the packet cap6 describes, to dst */
+int cap_v6_packet(uint8_t *b, const uint8_t *dmac, const uint8_t *smac, const uint8_t dst[16], int hlim)
+{
+    uint8_t p[200];
+    int n = 0, nh = 58;
+    memset(p, 0, sizeof p);
+    if (cap6.type == 0) {           /* a UDP probe */
+        nh = 17;
+        put16(p, (unsigned)cap6.sport);
+        put16(p + 2, (unsigned)cap6.dport);
+        put16(p + 4, 8 + 32);
+        n = 40;
+    } else if (cap6.type == 128 || cap6.type == 129) {
+        p[0] = (uint8_t)cap6.type;
+        put16(p + 4, (unsigned)cap6.id);
+        put16(p + 6, (unsigned)cap6.seq);
+        n = 8 + echo_data(p + 8, cap6.os);
+    } else {                        /* unreachable (1) or time exceeded (3): the packet it is about */
+        p[0] = (uint8_t)cap6.type;
+        p[1] = (uint8_t)cap6.code;
+        uint8_t *q = p + 8;
+        int ilen = cap6.itype ? 8 + 32 : 40;
+        put32(q, 0x60000000u);
+        put16(q + 4, (unsigned)ilen);
+        q[6] = cap6.itype ? 58 : 17;
+        q[7] = (uint8_t)cap6.ihl;
+        memcpy(q + 8, cap6.isrc, 16);
+        memcpy(q + 24, cap6.idst, 16);
+        if (cap6.itype) {
+            q[40] = (uint8_t)cap6.itype;
+            put16(q + 44, (unsigned)cap6.id);
+            put16(q + 46, (unsigned)cap6.seq);
+        } else {
+            put16(q + 40, (unsigned)cap6.isport);
+            put16(q + 42, (unsigned)cap6.idport);
+            put16(q + 44, 40);
+        }
+        n = 8 + 48;
+    }
+    return cap_ip6_frame(b, dmac, smac, cap6.src, dst, hlim, nh, p, n, 0);
 }
 
 int cap_arp_frame(uint8_t *b, int op, const uint8_t *smac, uint32_t sip, const uint8_t *tmac, uint32_t tip)
@@ -554,6 +696,11 @@ typedef struct {
     uint32_t seq, ack;
     int flags, win, thl;
     int pay, paylen;        /* the application's bytes */
+    int llc;                /* an 802.3 frame (a length, not a type): its LLC header at l3 */
+    int stp, cdp, lldp;     /* offsets of a BPDU, a CDP message, LLDP's TLVs (0: none) */
+    int pvst, pvid;         /* Cisco's PVST+ BPDU, and its VLAN */
+    int ip6, hlim, nh6;     /* IPv6: hop limit, next header */
+    uint8_t src6[16], dst6[16];
 } Dec;
 
 static void decode(Dec *d, const uint8_t *b, int len)
@@ -579,6 +726,54 @@ static void decode(Dec *d, const uint8_t *b, int len)
     if (d->etype == 0x0806 && left >= 28) {
         d->arp = 1;
         d->op = (int)get16(n + 6);
+        return;
+    }
+    if (d->etype <= 1500 && left >= 3) {        /* 802.3: LLC, maybe SNAP */
+        d->llc = 1;
+        if (n[0] == 0x42 && n[1] == 0x42 && left >= 3 + 35)
+            d->stp = d->l3 + 3;
+        else if (n[0] == 0xaa && n[1] == 0xaa && left >= 8 && n[3] == 0 && n[4] == 0 && n[5] == 0x0c) {
+            unsigned pid = get16(n + 6);
+            if (pid == 0x2000 && left >= 12)
+                d->cdp = d->l3 + 8;
+            else if (pid == 0x010b && left >= 8 + 35) {
+                d->stp = d->l3 + 8;
+                d->pvst = 1;
+                int tl = d->stp + 36;           /* (a config BPDU padded to 36) */
+                if (tl + 6 <= len)
+                    d->pvid = (int)get16(b + tl + 4);
+            }
+        }
+        return;
+    }
+    if (d->etype == 0x88cc) {
+        d->lldp = d->l3;
+        return;
+    }
+    if (d->etype == 0x86dd && left >= 40) {
+        d->ip6 = 1;
+        memcpy(d->src6, n + 8, 16);
+        memcpy(d->dst6, n + 24, 16);
+        d->hlim = n[7];
+        d->nh6 = n[6];
+        d->proto = n[6];
+        d->l4 = d->l3 + 40;
+        d->l4len = (int)get16(n + 4);
+        if (d->l4 + d->l4len > len)
+            d->l4len = len - d->l4;
+        const uint8_t *t = b + d->l4;
+        if (d->proto == 58 && d->l4len >= 8) {
+            d->itype = t[0];
+            d->icode = t[1];
+            d->iid = (int)get16(t + 4);
+            d->iseq = (int)get16(t + 6);
+        } else if (d->proto == P_UDP && d->l4len >= 8) {
+            d->sport = (int)get16(t);
+            d->dport = (int)get16(t + 2);
+            d->ulen = (int)get16(t + 4);
+            d->pay = d->l4 + 8;
+            d->paylen = d->l4len - 8;
+        }
         return;
     }
     if (d->etype != 0x0800 || left < 20)
@@ -641,6 +836,14 @@ static const char *app(const Dec *d)
 {
     int lo = d->sport < d->dport ? d->sport : d->dport;
     int p[2] = { d->sport, d->dport };
+    if (d->proto == 89)
+        return "OSPF";
+    if (d->proto == 112)
+        return "VRRP";
+    if (d->proto == 58 && d->ip6)
+        return "ICMPv6";
+    if (d->proto == P_UDP && (p[0] == 1985 || p[1] == 1985) && d->paylen > 0)
+        return d->dst == 0xe0000066 ? "HSRPv2" : "HSRP";
     if (d->proto == P_UDP) {
         for (int k = 0; k < 2; k++) {
             if (p[k] == 53)
@@ -932,11 +1135,174 @@ static void tcp_flags_s(int f, char *o)
         }
 }
 
+/* "32768/1/00:1b:54:60:40:00": a bridge ID as Wireshark writes it (priority/VLAN/MAC) */
+static void bridge_s(const uint8_t *p, char *o)
+{
+    char m[24];
+    mac_s(p + 2, m);
+    unsigned v = get16(p);
+    sprintf(o, "%u/%u/%s", v & 0xf000, v & 0x0fff, m);
+}
+
+/* a CDP TLV's value: its length, or -1 */
+static int cdp_find(const Dec *d, int type, const uint8_t **v)
+{
+    const uint8_t *c = d->b + d->cdp;
+    int len = d->len - d->cdp;
+    for (int at = 4; at + 4 <= len;) {
+        int t = (int)get16(c + at), l = (int)get16(c + at + 2);
+        if (l < 4 || at + l > len)
+            break;
+        if (t == type) {
+            *v = c + at + 4;
+            return l - 4;
+        }
+        at += l;
+    }
+    return -1;
+}
+
+/* an LLDP TLV's value: its length, or -1 */
+static int lldp_find(const Dec *d, int type, const uint8_t **v)
+{
+    const uint8_t *c = d->b + d->lldp;
+    int len = d->len - d->lldp;
+    for (int at = 0; at + 2 <= len;) {
+        int t = c[at] >> 1, l = (c[at] & 1) << 8 | c[at + 1];
+        if (!t || at + 2 + l > len)
+            break;
+        if (t == type) {
+            *v = c + at + 2;
+            return l;
+        }
+        at += 2 + l;
+    }
+    return -1;
+}
+
+static const char *icmp6_name(int t)
+{
+    switch (t) {
+    case 1: return "Destination Unreachable";
+    case 3: return "Time Exceeded";
+    case 128: return "Echo (ping) request";
+    case 129: return "Echo (ping) reply";
+    case 133: return "Router Solicitation";
+    case 134: return "Router Advertisement";
+    case 135: return "Neighbor Solicitation";
+    case 136: return "Neighbor Advertisement";
+    }
+    return "Unknown";
+}
+
+/* the Info column for what is not IPv4 or ARP: spanning tree, CDP, LLDP, IPv6 */
+static int info_more(Ctx *x, const Dec *d, int no, Buf *o, const char **proto)
+{
+    (void)x, (void)no;
+    char r[48], m[24];
+    if (d->stp) {
+        const uint8_t *s = d->b + d->stp;
+        *proto = "STP";
+        bridge_s(s + 5, r);
+        buf_printf(o, "%s Root = %s  Cost = %u  Port = 0x%04x", s[3] == 2 ? "RST." : "Conf.", r, get32(s + 13),
+                   get16(s + 25));
+        return 1;
+    }
+    if (d->cdp) {
+        const uint8_t *v;
+        int l;
+        *proto = "CDP";
+        buf_adds(o, "Device ID: ");
+        if ((l = cdp_find(d, 1, &v)) >= 0)
+            text_line(o, v, l, 64);
+        buf_adds(o, "  Port ID: ");
+        if ((l = cdp_find(d, 3, &v)) >= 0)
+            text_line(o, v, l, 64);
+        buf_adds(o, "  ");
+        return 1;
+    }
+    if (d->llc) {
+        *proto = "LLC";
+        buf_adds(o, "Logical-Link Control");
+        return 1;
+    }
+    if (d->lldp) {
+        const uint8_t *v;
+        int l;
+        *proto = "LLDP";
+        if ((l = lldp_find(d, 1, &v)) == 7 && v[0] == 4) {
+            mac_s(v + 1, m);
+            buf_printf(o, "MA/%s ", m);
+        }
+        if ((l = lldp_find(d, 2, &v)) > 1) {
+            buf_adds(o, v[0] == 5 ? "IN/" : "");
+            text_line(o, v + 1, l - 1, 40);
+        }
+        if ((l = lldp_find(d, 3, &v)) == 2)
+            buf_printf(o, " %u", get16(v));
+        if ((l = lldp_find(d, 5, &v)) > 0) {
+            buf_adds(o, " SysN=");
+            text_line(o, v, l, 40);
+        }
+        return 1;
+    }
+    if (!d->ip6)
+        return 0;
+    if (d->proto == 89) {
+        *proto = "OSPF";
+        buf_adds(o, "Hello Packet");
+        return 1;
+    }
+    if (d->proto == 58) {
+        const uint8_t *t = d->b + d->l4;
+        char a6[48];
+        *proto = "ICMPv6";
+        if (d->itype == 128 || d->itype == 129)
+            buf_printf(o, "%s id=0x%04x, seq=%d, hop limit=%d", icmp6_name(d->itype), d->iid, d->iseq, d->hlim);
+        else if (d->itype == 135 && d->l4len >= 24) {
+            ip6_str(t + 8, a6, 0);
+            buf_printf(o, "Neighbor Solicitation for %s", a6);
+            if (d->l4len >= 32 && t[24] == 1) {
+                mac_s(t + 26, m);
+                buf_printf(o, " from %s", m);
+            }
+        } else if (d->itype == 136 && d->l4len >= 24) {
+            ip6_str(t + 8, a6, 0);
+            buf_printf(o, "Neighbor Advertisement %s (%s%s%s)", a6, t[4] & 0x80 ? "rtr, " : "", t[4] & 0x40 ? "sol, " : "",
+                       t[4] & 0x20 ? "ovr" : "");
+            if (d->l4len >= 32 && t[24] == 2) {
+                mac_s(t + 26, m);
+                buf_printf(o, " is at %s", m);
+            }
+        } else if (d->itype == 134) {
+            mac_s(d->smac, m);
+            buf_printf(o, "Router Advertisement from %s", m);
+        } else if (d->itype == 1) {
+            static const char *C[] = { "no route to destination", "communication with destination administratively prohibited",
+                                       "beyond scope of source address", "Address unreachable", "Port unreachable" };
+            buf_printf(o, "Destination Unreachable (%s)", d->icode >= 0 && d->icode < 5 ? C[d->icode] : "?");
+        } else if (d->itype == 3)
+            buf_adds(o, "Time Exceeded (hop limit exceeded in transit)");
+        else
+            buf_adds(o, icmp6_name(d->itype));
+        return 1;
+    }
+    if (d->proto == P_UDP) {
+        *proto = "UDP";
+        buf_printf(o, "%d → %d Len=%d", d->sport, d->dport, d->paylen);
+        return 1;
+    }
+    *proto = "IPv6";
+    return 1;
+}
+
 /* the Info column */
 static void info(Ctx *x, const Dec *d, int no, Buf *o, const char **proto)
 {
     char a[16], b[16], m[24];
     *proto = "Ethernet";
+    if (info_more(x, d, no, o, proto))
+        return;
     if (d->arp) {
         const uint8_t *n = d->b + d->l3;
         *proto = "ARP";
@@ -952,6 +1318,23 @@ static void info(Ctx *x, const Dec *d, int no, Buf *o, const char **proto)
     if (!d->ip)
         return;
     *proto = app(d);
+    if (d->proto == 89) {
+        static const char *T[] = { "", "Hello Packet", "DB Description", "LS Request", "LS Update", "LS Acknowledge" };
+        int t = d->l4len > 1 ? d->b[d->l4 + 1] : 0;
+        buf_adds(o, t >= 1 && t <= 5 ? T[t] : "OSPF");
+        return;
+    }
+    if (d->proto == 112) {
+        buf_printf(o, "Announcement (v%d)", d->l4len ? d->b[d->l4] >> 4 : 2);
+        return;
+    }
+    if (!strncmp(*proto, "HSRP", 4)) {
+        const uint8_t *h = d->b + d->pay;
+        int st = !strcmp(*proto, "HSRPv2") ? (d->paylen > 4 ? (h[4] == 6 ? 16 : h[4] == 5 ? 8 : 0) : 0)
+                                           : (d->paylen > 2 ? h[2] : 0);
+        buf_printf(o, "Hello (state %s)", st == 16 ? "Active" : st == 8 ? "Standby" : "Speak");
+        return;
+    }
     if (d->proto == P_ICMP) {
         if (d->itype == 8 || d->itype == 0) {
             int req = -1;
@@ -1081,6 +1464,202 @@ static void info(Ctx *x, const Dec *d, int no, Buf *o, const char **proto)
     }
 }
 
+static void hello_detail(Buf *o, const uint8_t *p, int len, int v3)
+{
+    char a[16], r[16];
+    if (len < 16)
+        return;
+    ip_str(get32(p + 4), r);
+    ip_str(get32(p + 8), a);
+    buf_printf(o, "Open Shortest Path First\n    OSPF Header\n        Version: %d\n        Message Type: Hello Packet (1)\n"
+                  "        Packet Length: %u\n        Source OSPF Router: %s\n        Area ID: %s%s\n"
+                  "        Checksum: 0x%04x [correct]\n", p[0], get16(p + 2), r, a, get32(p + 8) ? "" : " (Backbone)",
+               get16(p + 12));
+    int h = v3 ? 16 : 24;
+    if (!v3)
+        buf_adds(o, "        Auth Type: Null (0)\n        Auth Data (none): 0000000000000000\n");
+    else
+        buf_printf(o, "        Instance ID: %d (IPv6 unicast AF)\n", p[14]);
+    if (len < h + 20)
+        return;
+    const uint8_t *q = p + h;
+    buf_adds(o, "    OSPF Hello Packet\n");
+    if (v3)
+        buf_printf(o, "        Interface ID: %u\n        Router Priority: %d\n        Options: 0x%06x, R, E, V6\n"
+                      "        Hello Interval [sec]: %u\n        Router Dead Interval [sec]: %u\n",
+                   get32(q), q[4], get32(q + 4) & 0xffffff, get16(q + 8), get16(q + 10));
+    else {
+        ip_str(get32(q), a);
+        buf_printf(o, "        Network Mask: %s\n        Hello Interval [sec]: %u\n        Options: 0x%02x, (E) External Routing\n"
+                      "        Router Priority: %d\n        Router Dead Interval [sec]: %u\n", a, get16(q + 4), q[6], q[7],
+                   get32(q + 8));
+    }
+    int at = v3 ? 12 : 12;
+    ip_str(get32(q + at), a);
+    buf_printf(o, "        Designated Router: %s\n", a);
+    ip_str(get32(q + at + 4), a);
+    buf_printf(o, "        Backup Designated Router: %s\n", a);
+    for (int k = h + 20; k + 4 <= len; k += 4) {
+        ip_str(get32(p + k), a);
+        buf_printf(o, "        Active Neighbor: %s\n", a);
+    }
+}
+
+/* the layers past Ethernet for what is not IPv4 or ARP */
+static int detail_more(Ctx *x, const Dec *d, int no, Buf *o)
+{
+    (void)x, (void)no;
+    char m[24], a[48], r[48];
+    if (d->llc) {
+        const uint8_t *l = d->b + d->l3;
+        if (l[0] == 0x42)
+            buf_adds(o, "Logical-Link Control\n    DSAP: Spanning Tree BPDU (0x42)\n    SSAP: Spanning Tree BPDU (0x42)\n"
+                        "    Control field: U, func=UI (0x03)\n");
+        else if (l[0] == 0xaa)
+            buf_printf(o, "Logical-Link Control\n    DSAP: SNAP (0xaa)\n    SSAP: SNAP (0xaa)\n    Control field: U, func=UI (0x03)\n"
+                          "    Organization Code: 00:00:0c (Cisco Systems, Inc)\n    PID: %s (0x%04x)\n",
+                       d->cdp ? "CDP" : d->pvst ? "PVSTP+" : "Unknown", get16(l + 6));
+    }
+    if (d->stp) {
+        const uint8_t *s = d->b + d->stp;
+        int rst = s[3] == 2;
+        bridge_s(s + 5, r);
+        bridge_s(s + 17, a);
+        buf_printf(o, "Spanning Tree Protocol\n    Protocol Identifier: Spanning Tree Protocol (0x0000)\n"
+                      "    Protocol Version Identifier: %s (%d)\n    BPDU Type: %s (0x%02x)\n    BPDU flags: 0x%02x%s\n"
+                      "    Root Identifier: %s\n    Root Path Cost: %u\n    Bridge Identifier: %s\n"
+                      "    Port identifier: 0x%04x\n    Message Age: %u\n    Max Age: %u\n    Hello Time: %u\n"
+                      "    Forward Delay: %u\n", rst ? "Rapid Spanning Tree" : "Spanning Tree", s[2],
+                   rst ? "Rapid/Multiple Spanning Tree" : "Configuration", s[3], s[4],
+                   rst ? " (Forwarding, Learning, Port Role: Designated)" : "", r, get32(s + 13), a, get16(s + 25),
+                   get16(s + 27) / 256, get16(s + 29) / 256, get16(s + 31) / 256, get16(s + 33) / 256);
+        if (d->pvst)
+            buf_printf(o, "    Originating VLAN (PVID): %d\n", d->pvid);
+        return 1;
+    }
+    if (d->cdp) {
+        const uint8_t *c = d->b + d->cdp, *v;
+        int l;
+        buf_printf(o, "Cisco Discovery Protocol\n    Version: %d\n    TTL: %d seconds\n    Checksum: 0x%04x\n", c[0], c[1],
+                   get16(c + 2));
+        static const struct { int t; const char *n; } T[] = { { 1, "Device ID" }, { 3, "Port ID" }, { 5, "Software Version" },
+                                                              { 6, "Platform" } };
+        for (int k = 0; k < 4; k++)
+            if ((l = cdp_find(d, T[k].t, &v)) >= 0) {
+                buf_printf(o, "    %s: ", T[k].n);
+                text_line(o, v, l, 120);
+                buf_adds(o, "\n");
+            }
+        if ((l = cdp_find(d, 2, &v)) >= 13) {
+            ip_str(get32(v + 9), a);
+            buf_printf(o, "    Addresses\n        IP Address: %s\n", a);
+        }
+        if ((l = cdp_find(d, 4, &v)) == 4) {
+            uint32_t cp = get32(v);
+            buf_printf(o, "    Capabilities: 0x%08x%s%s%s\n", cp, cp & 1 ? ", Router" : "", cp & 8 ? ", Switch" : "",
+                       cp & 0x20 ? ", IGMP capable" : "");
+        }
+        if ((l = cdp_find(d, 10, &v)) == 2)
+            buf_printf(o, "    Native VLAN: %u\n", get16(v));
+        if ((l = cdp_find(d, 11, &v)) == 1)
+            buf_printf(o, "    Duplex: %s\n", v[0] ? "Full" : "Half");
+        return 1;
+    }
+    if (d->lldp) {
+        const uint8_t *v;
+        int l;
+        buf_adds(o, "Link Layer Discovery Protocol\n");
+        if ((l = lldp_find(d, 1, &v)) == 7) {
+            mac_s(v + 1, m);
+            buf_printf(o, "    Chassis Subtype = MAC address, Id: %s\n", m);
+        }
+        if ((l = lldp_find(d, 2, &v)) > 1) {
+            buf_adds(o, "    Port Subtype = Interface name, Id: ");
+            text_line(o, v + 1, l - 1, 60);
+            buf_adds(o, "\n");
+        }
+        if ((l = lldp_find(d, 3, &v)) == 2)
+            buf_printf(o, "    Time To Live = %u sec\n", get16(v));
+        if ((l = lldp_find(d, 4, &v)) > 0) {
+            buf_adds(o, "    Port Description = ");
+            text_line(o, v, l, 60);
+            buf_adds(o, "\n");
+        }
+        if ((l = lldp_find(d, 5, &v)) > 0) {
+            buf_adds(o, "    System Name = ");
+            text_line(o, v, l, 60);
+            buf_adds(o, "\n");
+        }
+        if ((l = lldp_find(d, 7, &v)) == 4)
+            buf_printf(o, "    Capabilities\n        Capabilities: 0x%04x\n        Enabled Capabilities: 0x%04x%s%s\n", get16(v),
+                       get16(v + 2), get16(v + 2) & 0x10 ? " (Router)" : "", get16(v + 2) & 4 ? " (Bridge)" : "");
+        buf_adds(o, "    End of LLDPDU\n");
+        return 1;
+    }
+    if (!d->ip6)
+        return 0;
+    const uint8_t *h = d->b + d->l3, *t = d->b + d->l4;
+    ip6_str(d->src6, a, 0);
+    ip6_str(d->dst6, r, 0);
+    buf_printf(o, "Internet Protocol Version 6, Src: %s, Dst: %s\n    0110 .... = Version: 6\n"
+                  "    Traffic Class: 0x%02x\n    Payload Length: %u\n    Next Header: %s (%d)\n    Hop Limit: %d\n"
+                  "    Source Address: %s\n    Destination Address: %s\n", a, r, (get16(h) >> 4) & 0xff, get16(h + 4),
+               d->nh6 == 58 ? "ICMPv6" : d->nh6 == 17 ? "UDP" : d->nh6 == 89 ? "OSPF IGP" : "?", d->nh6, d->hlim, a, r);
+    if (d->nh6 == 89) {
+        hello_detail(o, t, d->l4len, 1);
+        return 1;
+    }
+    if (d->nh6 == 17) {
+        buf_printf(o, "User Datagram Protocol, Src Port: %d, Dst Port: %d\n    Length: %d\n", d->sport, d->dport, d->ulen);
+        return 1;
+    }
+    if (d->nh6 != 58)
+        return 1;
+    buf_printf(o, "Internet Control Message Protocol v6\n    Type: %s (%d)\n    Code: %d\n    Checksum: 0x%04x [correct]\n",
+               icmp6_name(d->itype), d->itype, d->icode, get16(t + 2));
+    if (d->itype == 128 || d->itype == 129)
+        buf_printf(o, "    Identifier: 0x%04x\n    Sequence: %d\n    Data (%d bytes)\n", d->iid, d->iseq, d->l4len - 8);
+    else if ((d->itype == 135 || d->itype == 136) && d->l4len >= 24) {
+        if (d->itype == 136)
+            buf_printf(o, "    Flags: 0x%02x000000, %s%s%s\n", t[4], t[4] & 0x80 ? "Router, " : "", t[4] & 0x40 ? "Solicited, " : "",
+                       t[4] & 0x20 ? "Override" : "");
+        ip6_str(t + 8, a, 0);
+        buf_printf(o, "    Target Address: %s\n", a);
+        if (d->l4len >= 32) {
+            mac_s(t + 26, m);
+            buf_printf(o, "    ICMPv6 Option (%s link-layer address : %s)\n", t[24] == 1 ? "Source" : "Target", m);
+        }
+    } else if (d->itype == 134 && d->l4len >= 16) {
+        buf_printf(o, "    Cur hop limit: %d\n    Flags: 0x%02x, Prf (Default Router Preference): %s\n"
+                      "    Router lifetime (s): %u\n    Reachable time (ms): %u\n    Retrans timer (ms): %u\n", t[4], t[5],
+                   (t[5] >> 3 & 3) == 1 ? "High" : (t[5] >> 3 & 3) == 3 ? "Low" : "Medium", get16(t + 6), get32(t + 8),
+                   get32(t + 12));
+        for (int k = 16; k + 8 <= d->l4len && t[k + 1];) {
+            int ol = t[k + 1] * 8;
+            if (k + ol > d->l4len)
+                break;
+            if (t[k] == 1) {
+                mac_s(t + k + 2, m);
+                buf_printf(o, "    ICMPv6 Option (Source link-layer address : %s)\n", m);
+            } else if (t[k] == 5)
+                buf_printf(o, "    ICMPv6 Option (MTU : %u)\n", get32(t + k + 4));
+            else if (t[k] == 3 && ol == 32) {
+                ip6_str(t + k + 16, a, 0);
+                buf_printf(o, "    ICMPv6 Option (Prefix information : %s/%d)\n        Flag: 0x%02x, On-link flag(L), "
+                              "Autonomous address-configuration flag(A)\n        Valid Lifetime: %u\n        Preferred Lifetime: %u\n",
+                           a, t[k + 2], t[k + 3], get32(t + k + 4), get32(t + k + 8));
+            }
+            k += ol;
+        }
+    } else if ((d->itype == 1 || d->itype == 3) && d->l4len >= 48) {
+        ip6_str(t + 16, a, 0);
+        ip6_str(t + 32, r, 0);
+        buf_printf(o, "    Internet Protocol Version 6, Src: %s, Dst: %s (the packet it is about)\n        Hop Limit: %d\n",
+                   a, r, t[15]);
+    }
+    return 1;
+}
+
 /* the detail: every field, layer by layer */
 static void detail(Ctx *x, const Dec *d, const Frame *f, int no, const char *ifname, Buf *o)
 {
@@ -1093,7 +1672,8 @@ static void detail(Ctx *x, const Dec *d, const Frame *f, int no, const char *ifn
         return;
     mac_s(d->dmac, a);
     mac_s(d->smac, b);
-    buf_printf(o, "Ethernet II, Src: %s, Dst: %s\n    Destination: %s%s\n    Source: %s\n", b,
+    buf_printf(o, "%s, Src: %s, Dst: %s\n    Destination: %s%s\n    Source: %s\n",
+               d->llc ? "IEEE 802.3 Ethernet" : "Ethernet II", b,
                is_bcast(d->dmac) ? "Broadcast (ff:ff:ff:ff:ff:ff)" : a, is_bcast(d->dmac) ? "Broadcast " : "",
                is_bcast(d->dmac) ? "(ff:ff:ff:ff:ff:ff)" : a, b);
     if (get16(d->b + 12) == 0x8100) {
@@ -1110,8 +1690,14 @@ static void detail(Ctx *x, const Dec *d, const Frame *f, int no, const char *ifn
                       "    ...0 .... .... .... = DEI: Ineligible\n    .... %s = ID: %d\n", d->pri, d->vlan,
                    d->pri >> 2 & 1, d->pri >> 1 & 1, d->pri & 1, d->pri, bits, d->vlan);
     }
-    buf_printf(o, "    Type: %s (0x%04x)\n", d->etype == 0x0806 ? "ARP" : d->etype == 0x0800 ? "IPv4" : "Unknown",
-               d->etype);
+    if (d->llc)
+        buf_printf(o, "    Length: %u\n", d->etype);
+    else
+        buf_printf(o, "    Type: %s (0x%04x)\n", d->etype == 0x0806 ? "ARP" : d->etype == 0x0800 ? "IPv4"
+                   : d->etype == 0x86dd ? "IPv6" : d->etype == 0x88cc ? "802.1 Link Layer Discovery Protocol (LLDP)"
+                   : "Unknown", d->etype);
+    if (detail_more(x, d, no, o))
+        return;
     if (d->arp) {
         const uint8_t *n = d->b + d->l3;
         char sm[24], tm[24], si[16], ti[16];
@@ -1138,6 +1724,19 @@ static void detail(Ctx *x, const Dec *d, const Frame *f, int no, const char *ifn
                d->proto == P_ICMP ? "ICMP" : d->proto == P_TCP ? "TCP" : d->proto == P_UDP ? "UDP" : "?", d->proto,
                d->ipsum, a, b);
     const uint8_t *t = d->b + d->l4;
+    if (d->proto == 89) {
+        hello_detail(o, t, d->l4len, 0);
+        return;
+    }
+    if (d->proto == 112 && d->l4len >= 20) {
+        ip_str(get32(t + 8), a);
+        buf_printf(o, "Virtual Router Redundancy Protocol\n    Version %d, Packet type 1 (Advertisement)\n"
+                      "    Virtual Rtr ID: %d\n    Priority: %d%s\n    Addr Count: %d\n    Auth Type: No Authentication (0)\n"
+                      "    Adver Int: %d\n    Checksum: 0x%04x [correct]\n    IP Address: %s\n", t[0] >> 4, t[1], t[2],
+                   t[2] == 255 ? " (Current Master has priority 255)" : t[2] == 100 ? " (Default priority for a backup VRRP router)" : " (Non-default backup priority)",
+                   t[3], t[5], get16(t + 6), a);
+        return;
+    }
     if (d->proto == P_ICMP) {
         Buf i = { 0 };
         const char *pr;
@@ -1200,7 +1799,23 @@ static void detail(Ctx *x, const Dec *d, const Frame *f, int no, const char *ifn
     }
     const char *pr = app(d);
     const uint8_t *p = d->b + d->pay;
-    if (!strcmp(pr, "DNS"))
+    if (!strcmp(pr, "HSRP") && d->paylen >= 20) {
+        char v[16];
+        ip_str(get32(p + 16), v);
+        buf_printf(o, "Cisco Hot Standby Router Protocol\n    Version: %d\n    Op Code: Hello (0)\n    State: %s (%d)\n"
+                      "    Hellotime: Default (3)\n    Holdtime: Default (10)\n    Priority: %d\n    Group: %d\n"
+                      "    Authentication Data: Default (cisco)\n    Virtual IP Address: %s\n", p[0],
+                   p[2] == 16 ? "Active" : p[2] == 8 ? "Standby" : "Speak", p[2], p[5], p[6], v);
+    } else if (!strcmp(pr, "HSRPv2") && d->paylen >= 42) {
+        char v[16], mm[24];
+        ip_str(get32(p + 26), v);
+        mac_s(p + 8, mm);
+        buf_printf(o, "Cisco Hot Standby Router Protocol\n    Group State TLV: Type=1 Len=40\n        Version: 2\n"
+                      "        Op Code: Hello (0)\n        State: %s (%d)\n        IP Ver.: IPv4 (4)\n        Group: %u\n"
+                      "        Identifier: %s\n        Priority: %u\n        Hellotime: Default (3000)\n"
+                      "        Holdtime: Default (10000)\n        Virtual IP Address: %s\n", p[4] == 6 ? "Active" : "Standby",
+                   p[4], get16(p + 6), mm, get32(p + 14), v);
+    } else if (!strcmp(pr, "DNS"))
         dns_info(d, o, 1);
     else if (!strcmp(pr, "DHCP"))
         dhcp_detail(d, o);
@@ -1308,7 +1923,7 @@ static int term(const Dec *d, const char *t)
         }
     } else {
         sscanf(t, "%39s", k);
-        const char *pr = d->ip ? app(d) : "";
+        const char *pr = d->ip || d->ip6 ? app(d) : "";
         if (!strcmp(k, "arp"))
             r = d->arp;
         else if (!strcmp(k, "ip"))
@@ -1316,7 +1931,23 @@ static int term(const Dec *d, const char *t)
         else if (!strcmp(k, "icmp"))
             r = d->ip && d->proto == P_ICMP;
         else if (!strcmp(k, "udp"))
-            r = d->ip && d->proto == P_UDP;
+            r = (d->ip || d->ip6) && d->proto == P_UDP;
+        else if (!strcmp(k, "ipv6"))
+            r = d->ip6;
+        else if (!strcmp(k, "icmpv6"))
+            r = d->ip6 && d->proto == 58;
+        else if (!strcmp(k, "stp"))
+            r = d->stp != 0;
+        else if (!strcmp(k, "cdp"))
+            r = d->cdp != 0;
+        else if (!strcmp(k, "lldp"))
+            r = d->lldp != 0;
+        else if (!strcmp(k, "ospf"))
+            r = (d->ip || d->ip6) && d->proto == 89;
+        else if (!strcmp(k, "vrrp"))
+            r = d->ip && d->proto == 112;
+        else if (!strcmp(k, "hsrp"))
+            r = d->ip && !strncmp(pr, "HSRP", 4);
         else if (!strcmp(k, "tcp"))
             r = d->ip && d->proto == P_TCP;
         else if (!strcmp(k, "vlan"))
@@ -1376,7 +2007,8 @@ static int filter_ok(const char *filter)
     static const char *W[] = { "arp", "ip", "icmp", "udp", "tcp", "vlan", "dns", "dhcp", "bootp", "http", "telnet",
                                "ssh", "tls", "syslog", "ntp", "ip.addr", "ip.src", "ip.dst", "tcp.port", "udp.port",
                                "vlan.id", "ip.ttl", "icmp.type", "arp.opcode", "tcp.flags.syn", "tcp.flags.reset",
-                               "eth.addr", "not", "and", "or", NULL };
+                               "eth.addr", "not", "and", "or", "ipv6", "icmpv6", "stp", "cdp", "lldp", "ospf", "vrrp",
+                               "hsrp", NULL };
     char f[256];
     snprintf(f, sizeof f, "%s", filter);
     for (char *p = f; *p; p++)
@@ -1406,8 +2038,9 @@ static const char *cap_port_name(const Capture *c)
 
 enum { V_LINES, V_DETAIL, V_HEX, V_IOS_BRIEF };
 
-static void render(const Capture *c, int view, const char *filter, int count, Buf *o)
+static void render(Capture *c, int view, const char *filter, int count, Buf *o)
 {
+    settle(c);
     Ctx *x = xmalloc(sizeof *x);
     memset(x, 0, sizeof *x);
     int shown = 0;
@@ -1426,10 +2059,13 @@ static void render(const Capture *c, int view, const char *filter, int count, Bu
             continue;
         }
         shown++;
-        char s[24], t[24];
+        char s[48], t[48];
         if (d.ip) {
             ip_str(d.src, s);
             ip_str(d.dst, t);
+        } else if (d.ip6) {
+            ip6_str(d.src6, s, 0);
+            ip6_str(d.dst6, t, 0);
         } else if (d.dmac) {
             mac_s(d.smac, s);
             if (is_bcast(d.dmac))
@@ -1439,8 +2075,19 @@ static void render(const Capture *c, int view, const char *filter, int count, Bu
         } else
             s[0] = t[0] = '\0';
         if (view == V_IOS_BRIEF) {
-            buf_printf(o, "%4d %5d %11.6f   %-16s ->  %-16s 0  BE   %s\n", i, c->f[i].len, c->f[i].t, s, t,
-                       d.ip ? (d.proto == P_ICMP ? "ICMP" : d.proto == P_TCP ? "TCP" : "UDP") : pr);
+            int ds = d.ip ? d.b[d.l3 + 1] >> 2 : d.ip6 ? (int)(get16(d.b + d.l3) >> 6 & 0x3f) : 0;
+            char dn[8];
+            if (ds == 46)
+                snprintf(dn, sizeof dn, "EF");
+            else if (ds && ds % 8 == 0)
+                snprintf(dn, sizeof dn, "CS%d", ds / 8);
+            else if (ds && ds % 2 == 0 && (ds >> 1 & 3) && ds / 8 <= 4)
+                snprintf(dn, sizeof dn, "AF%d%d", ds / 8, (ds >> 1) & 3);
+            else
+                snprintf(dn, sizeof dn, ds ? "%d" : "BE", ds);
+            buf_printf(o, "%4d %5d %11.6f   %-16s ->  %-16s %-2d %-4s %s\n", i, c->f[i].len, c->f[i].t, s, t, ds, dn,
+                       d.ip && (d.proto == P_ICMP || d.proto == P_TCP || d.proto == P_UDP)
+                           ? (d.proto == P_ICMP ? "ICMP" : d.proto == P_TCP ? "TCP" : "UDP") : pr);
         } else {
             if (view != V_LINES && shown > 1)
                 buf_adds(o, "\n");
@@ -1464,8 +2111,9 @@ static void render(const Capture *c, int view, const char *filter, int count, Bu
         buf_adds(o, filter && *filter ? "(no frames match the filter)\n" : "(no frames captured yet)\n");
 }
 
-static int save_pcap(const Capture *c, const char *path, char *err, size_t n)
+static int save_pcap(Capture *c, const char *path, char *err, size_t n)
 {
+    settle(c);
     FILE *f = fopen(path, "wb");
     if (!f) {
         snprintf(err, n, "%s: %s", path, strerror(errno));
@@ -1530,6 +2178,9 @@ static void start(Capture *c)
     c->n = 0;
     c->t0 = wall();
     c->last = 0;
+    c->gen = 0;
+    c->stopped = 0;
+    c->unsorted = 0;
     c->running = 1;
     c->serial = ++serial;
 }
@@ -1598,12 +2249,30 @@ void cap_host(const char *args, Buf *o)
         buf_printf(o, "OK capturing on %s %s (%s)\n", d->name, d->ifs[i].name, dirs == 3 ? "both ways" : dirs == 1 ? "in" : "out");
         return;
     }
+    if (!strcmp(verb, "wait")) {        /* let time pass on the captures' clock */
+        double sec = n > 1 ? atof(a[1]) : 0;
+        if (sec <= 0 || sec > 3600) {
+            buf_adds(o, "ERR capture wait SECONDS (1 to 3600): the captures' clock moves on that far\n");
+            return;
+        }
+        if (!cap_on()) {
+            buf_adds(o, "ERR no capture is running\n");
+            return;
+        }
+        cap_tick(sec);
+        for (int k = 0; k < NCAP; k++)
+            if (C[k].used && C[k].running)
+                settle(&C[k]);
+        buf_printf(o, "OK %g seconds on\n", sec);
+        return;
+    }
     if (!strcmp(verb, "list")) {
         int any = 0;
         for (int k = 0; k < NCAP; k++) {
             Capture *c = &C[k];
             if (!c->used || c->port < 0)
                 continue;
+            settle(c);
             any = 1;
             buf_printf(o, "%-20s %-22s %s, %d frames%s\n", c->ios ? c->name : c->name, cap_port_name(c),
                        c->running ? "running" : "stopped", c->n, c->ios ? " (monitor capture on the device)" : "");
@@ -1619,7 +2288,7 @@ void cap_host(const char *args, Buf *o)
             int k2 = 0;
             for (int k = 0; k < NCAP; k++)
                 if (C[k].used && !C[k].ios && C[k].running) {
-                    C[k].running = 0;
+                    stop_cap(&C[k]);
                     k2++;
                 }
             buf_printf(o, "OK stopped %d capture%s\n", k2, k2 == 1 ? "" : "s");
@@ -1629,7 +2298,7 @@ void cap_host(const char *args, Buf *o)
             buf_adds(o, "ERR no capture there\n");
             return;
         }
-        c->running = 0;
+        stop_cap(c);
         buf_printf(o, "OK stopped %s: %d frames\n", c->name, c->n);
         return;
     }
@@ -1679,7 +2348,7 @@ void cap_host(const char *args, Buf *o)
         }
         if (filter[0] && !filter_ok(filter)) {
             buf_printf(o, "ERR \"%s\" is not a filter netsim knows: arp, icmp, udp, tcp, dns, dhcp, http, telnet, "
-                          "ssh, tls, syslog, vlan; ip.addr==, ip.src==, ip.dst==, tcp.port==, udp.port==, vlan.id==, "
+                          "ssh, tls, syslog, vlan, stp, cdp, lldp, ospf, hsrp, vrrp, ipv6, icmpv6; ip.addr==, ip.src==, ip.dst==, tcp.port==, udp.port==, vlan.id==, "
                           "ip.ttl==, icmp.type==, arp.opcode==; with &&, ||, !\n", filter);
             return;
         }
@@ -1691,7 +2360,7 @@ void cap_host(const char *args, Buf *o)
         render(c, view, filter, count, o);
         return;
     }
-    buf_adds(o, "ERR capture start DEV IF [in|out|both] | stop [DEV IF] | show [DEV IF] [-V] [-x] [-c N] [-Y FILTER] | "
+    buf_adds(o, "ERR capture start DEV IF [in|out|both] | wait SECONDS | stop [DEV IF] | show [DEV IF] [-V] [-x] [-c N] [-Y FILTER] | "
                 "save FILE.pcap [DEV IF] | list | clear [DEV IF]\n");
 }
 
@@ -1793,7 +2462,7 @@ int c_moncap(Session *s, char **v, int n, int neg)
             outf(s, "Capture point %s is not active\n", name);
             return 0;
         }
-        c->running = 0;
+        stop_cap(c);
         outf(s, "Capture statistics collected at software:\n\tCapture duration - %d seconds\n\tPackets received - %d\n"
                 "\tPackets dropped - 0\n\tPackets oversized - 0\n\nStopped capture point : %s\n",
              (int)(wall() - c->t0), c->n, name);
@@ -1867,6 +2536,7 @@ int sh_moncap(Session *s, char **v, int n, int neg)
         return 0;
     }
     if (n == 4) {
+        settle(c);
         outf(s, "Status Information for Capture %s\n  Target Type:\n   Interface: %s, Direction: %s\n   Status : %s\n"
                 "  Filter Details:\n   %s\n  Buffer Details:\n   Buffer Type: LINEAR (default)\n   Buffer Size (in MB): 10\n"
                 "  Limit Details:\n   Number of Packets to capture: 0 (no limit)\n   Packets captured: %d\n", c->name,
@@ -1875,13 +2545,28 @@ int sh_moncap(Session *s, char **v, int n, int neg)
         return 0;
     }
     const char *how = n >= 6 ? v[5] : "";
+    char filter[256] = "";
+    if (n >= 7 && !strncasecmp(v[n - 2], "display-filter", 9)) {
+        const char *f = v[n - 1];       /* the filter, its quotes off */
+        size_t l = strlen(f);
+        if (l >= 2 && f[0] == '"' && f[l - 1] == '"')
+            snprintf(filter, sizeof filter, "%.*s", (int)l - 2, f + 1);
+        else
+            snprintf(filter, sizeof filter, "%s", f);
+        if (!filter_ok(filter)) {
+            outf(s, "%% Invalid display filter \"%s\"\n", filter);
+            return 0;
+        }
+    }
+    if (!strncasecmp(how, "display-filter", 9))
+        how = "";
     Buf o = { 0 };
     if (!strncasecmp(how, "brief", 2) || !how[0])
-        render(c, how[0] ? V_IOS_BRIEF : V_LINES, NULL, 0, &o);
+        render(c, how[0] ? V_IOS_BRIEF : V_LINES, filter, 0, &o);
     else if (!strncasecmp(how, "detailed", 3))
-        render(c, V_DETAIL, NULL, 0, &o);
+        render(c, V_DETAIL, filter, 0, &o);
     else
-        render(c, V_HEX, NULL, 0, &o);
+        render(c, V_HEX, filter, 0, &o);
     out(s, o.s ? o.s : "");
     buf_free(&o);
     return 0;

@@ -631,6 +631,29 @@ static void flood_record(const Flood *f, const uint8_t *fr, int len)
     free(pts);
 }
 
+/* the ports a multicast from d's interface i crosses (ra: one that RA guard stops goes no further) */
+int net_flood_pts(Device *d, int i, int ra, CapPt *pts, int max)
+{
+    Flood f;
+    flood(d, i, &f);
+    char *stop = xmalloc((size_t)(f.nn ? f.nn : 1));
+    int n = 0;
+    for (int k = 0; k < f.nn; k++) {
+        const Node *x = &f.n[k];
+        int par = k ? x->parent : -1;
+        stop[k] = par >= 0 && stop[par];
+        if (stop[k])
+            continue;
+        if (n < max && flood_pt(&f, k, &pts[n]))
+            n++;
+        if (ra && x->endpoint == -1 && x->port >= 0 && raguard_drops(&LAB.devs[x->dev], x->port))
+            stop[k] = 1;    /* it arrives here, and is dropped */
+    }
+    free(stop);
+    free(f.n);
+    return n;
+}
+
 void net_cap_l2(Device *d, int i, Device *to, int ti, int toward_d, const uint8_t *frame, int len)
 {
     if (!cap_on())
@@ -1307,10 +1330,47 @@ static int if_owns6(const Device *e, int i, const uint8_t a[16])
 }
 
 /* neighbor discovery: who on interface i's segment has target (a solicitation, an advertisement) */
+static int nd_has(const Device *d, const uint8_t a[16])
+{
+    for (int k = 0; k < d->nnd; k++)
+        if (!memcmp(d->nd[k].a, a, 16))
+            return 1;
+    return 0;
+}
+
+/* a Neighbor Solicitation (to the target's solicited-node group) or Advertisement, as bytes */
+static int nd_frame(uint8_t *fr, int adv, const uint8_t *smac, const uint8_t src[16], const uint8_t *dmac,
+                    const uint8_t dst[16], const uint8_t target[16], int router)
+{
+    uint8_t p[32], sn[16] = { 0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xff }, mm[6] = { 0x33, 0x33, 0xff };
+    memset(p, 0, sizeof p);
+    p[0] = adv ? 136 : 135;
+    if (adv)
+        p[4] = (uint8_t)((router ? 0x80 : 0) | 0x60);     /* (router,) solicited, override */
+    memcpy(p + 8, target, 16);
+    p[24] = adv ? 2 : 1;            /* target or source link-layer address */
+    p[25] = 1;
+    memcpy(p + 26, smac, 6);
+    if (!adv) {
+        memcpy(sn + 13, target + 13, 3);
+        memcpy(mm + 3, target + 13, 3);
+        dst = sn;
+        dmac = mm;
+    }
+    return cap_ip6_frame(fr, dmac, smac, src, dst, 255, 58, p, 32, 0);
+}
+
 static int nd_resolve(Device *d, int i, const uint8_t target[16], int *rdev, int *rif)
 {
     Flood f;
+    int fresh = cap_on() && !nd_has(d, target);
+    uint8_t myll[16];
+    v6_ll(d, i, myll);
     flood(d, i, &f);
+    if (fresh) {
+        uint8_t fr[200];
+        flood_record(&f, fr, nd_frame(fr, 0, if_mac(d, i), myll, NULL, NULL, target, 0));
+    }
     int hit = -1;
     for (int k = 0; k < f.nn && hit < 0; k++) {
         Node *n = &f.n[k];
@@ -1343,6 +1403,15 @@ static int nd_resolve(Device *d, int i, const uint8_t target[16], int *rdev, int
         }
     }
     path_through(&f, hit);
+    if (cap_on()) {
+        hop_chain(&f, hit);
+        if (fresh) {
+            uint8_t fr[200];
+            CapPt back[96];
+            int len = nd_frame(fr, 1, emac, target, if_mac(d, i), myll, target, e->type == DEV_ROUTER);
+            cap_record(back, hop_back(back), fr, len);
+        }
+    }
     *rdev = h->dev;
     *rif = h->endpoint;
     nd_learn(d, target, emac, i);
@@ -1354,6 +1423,16 @@ static int nd_resolve(Device *d, int i, const uint8_t target[16], int *rdev, int
 }
 
 static int g6_code;
+static int g6_off;          /* the sender's hop limit less forward6()'s 64 */
+
+static const uint8_t *nd_mac(const Device *d, const uint8_t a[16])
+{
+    static const uint8_t none[6];
+    for (int k = 0; k < d->nnd; k++)
+        if (!memcmp(d->nd[k].a, a, 16))
+            return d->nd[k].mac;
+    return none;
+}
 
 /*
  * An IPv6 packet from src6 to dst at d (in on in_if, or -1 at its source).
@@ -1362,6 +1441,8 @@ static int g6_code;
 static int forward6(Device *d, int in_if, const uint8_t dst[16], int hlim, Device **who, uint8_t who6[16],
                     int hops)
 {
+    if (in_if < 0)
+        g6_off = hlim == 64 && d->type == DEV_PC && d->os == OS_WINDOWS ? 64 : 0;
     if (v6_owns(d, dst)) {
         *who = d;
         memcpy(who6, dst, 16);
@@ -1414,6 +1495,11 @@ static int forward6(Device *d, int in_if, const uint8_t dst[16], int hlim, Devic
         g6_code = 3;
         return FW_UNREACH;
     }
+    if (cap_on()) {
+        uint8_t fr[300];
+        int len = cap_v6_packet(fr, nd_mac(d, has_nh ? nh : dst), if_mac(d, ifidx), dst, hlim + g6_off);
+        cap_record(g_hop, g_nhop, fr, len);
+    }
     return forward6(&LAB.devs[rd], ri, dst, hlim, who, who6, hops + 1);
 }
 
@@ -1449,6 +1535,14 @@ void net_ping6(Device *src, const uint8_t dst[16], PingResult *r)
     g6_code = 0;
     Device *who;
     uint8_t w6[16];
+    static int seq6;
+    memset(&cap6, 0, sizeof cap6);
+    memcpy(cap6.src, me, 16);
+    cap6.type = 128;
+    cap6.id = src->type == DEV_PC ? (src->os == OS_WINDOWS ? 1 : 0x2f41) : 0x1d;
+    cap6.seq = net_echo_seq ? net_echo_seq & 0xffff : ++seq6 & 0xffff;
+    net_echo_seq = 0;
+    cap6.os = src->type == DEV_PC ? src->os : -1;
     int st = forward6(src, -1, dst, 64, &who, w6, 0);
     r->src_arp_fail = g_src_fail;
     snprintf(r->path, sizeof r->path, "%s", path.s ? path.s : "");
@@ -1459,16 +1553,26 @@ void net_ping6(Device *src, const uint8_t dst[16], PingResult *r)
         buf_free(&path);
         Device *b;
         uint8_t b6[16];
+        memcpy(cap6.src, dst, 16);
+        cap6.type = 129;
         r->ok = forward6(who, -1, me, 64, &b, b6, 0) == FW_DELIVERED && b == src;
         r->ttl = (who->type == DEV_PC && who->os == OS_WINDOWS ? 128 : 64) - routers;
     } else if (st == FW_UNREACH) {
         buf_free(&path);
         Device *b;
         uint8_t b6[16];
+        memcpy(cap6.isrc, me, 16);
+        memcpy(cap6.idst, dst, 16);
+        cap6.itype = 128;
+        cap6.ihl = 64;
+        memcpy(cap6.src, w6, 16);
+        cap6.type = 1;
+        cap6.code = g6_code;
         r->unreachable = forward6(who, -1, me, 64, &b, b6, 0) == FW_DELIVERED && b == src;
         memcpy(r->from6, w6, 16);
         r->code6 = g6_code;
     }
+    cap_tick(src->type == DEV_PC ? 1.0 : 0.002);
     buf_free(&path);
 }
 
@@ -1484,12 +1588,30 @@ void net_trace6(Device *src, const uint8_t dst[16], PingResult *r, uint8_t hops[
         Device *who;
         uint8_t w6[16];
         g6_code = 0;
+        int icmp = src->type == DEV_PC && src->os == OS_WINDOWS;     /* Windows probes with echoes */
+        memset(&cap6, 0, sizeof cap6);
+        memcpy(cap6.src, me, 16);
+        cap6.type = icmp ? 128 : 0;
+        cap6.id = 1;
+        cap6.seq = hl;
+        cap6.os = icmp ? OS_WINDOWS : -1;
+        cap6.sport = 49152 + hl;
+        cap6.dport = 33434 + hl;
         int st = forward6(src, -1, dst, hl, &who, w6, 0);
         if (st == FW_DROPPED)
             continue;
         Device *b;
         uint8_t b6[16];
         buf_free(&path);
+        memcpy(cap6.isrc, me, 16);
+        memcpy(cap6.idst, dst, 16);
+        cap6.itype = icmp ? 128 : 0;
+        cap6.isport = cap6.sport;
+        cap6.idport = cap6.dport;
+        cap6.ihl = 1;
+        memcpy(cap6.src, st == FW_DELIVERED ? dst : w6, 16);
+        cap6.type = st == FW_TTL ? 3 : st == FW_DELIVERED ? (icmp ? 129 : 1) : 1;
+        cap6.code = st == FW_TTL ? 0 : st == FW_DELIVERED ? (icmp ? 0 : 4) : g6_code;
         if (forward6(who, -1, me, 64, &b, b6, 0) != FW_DELIVERED || b != src)
             continue;
         r->probes[hl - 1] = 7;

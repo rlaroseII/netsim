@@ -302,6 +302,89 @@ static void mac_arp(Session *s)
 
 /* --- ping and traceroute ----------------------------------------------------------------------- */
 
+/* ping to an IPv6 address: Linux's ping (or ping -6), macOS's ping6 */
+static void ping_v6(Session *s, const char *target, const uint8_t a[16], int count, int said_count)
+{
+    Device *d = s->dev;
+    int mac = d->os == OS_MAC, recv = 0, errs = 0;
+    int ifidx, has_nh;
+    uint8_t nh[16], me[16];
+    if (!if_link_up(d, 0) || (!v6_owns(d, a) && v6_lookup(d, a, &ifidx, nh, &has_nh) < 0)) {
+        out(s, mac ? "ping6: sendmsg: No route to host\n" : "ping: connect: Network is unreachable\n");
+        return;
+    }
+    uint8_t ad[4][16];
+    int pl[4];
+    if (v6_addrs(d, 0, ad, pl, 4))
+        memcpy(me, ad[0], 16);
+    else
+        v6_ll(d, 0, me);
+    char as[48], ms[48];
+    ip6_str(a, as, 0);
+    ip6_str(me, ms, 0);
+    if (mac)
+        outf(s, "PING6(56=40+8+8 bytes) %s --> %s\n", ms, as);
+    else
+        outf(s, "PING %s (%s) 56 data bytes\n", target, as);
+    for (int i = 0; i < count; i++) {
+        int seq = mac ? i : i + 1;
+        PingResult r;
+        net_echo_seq = seq ? seq : 0x10000;
+        net_ping6(d, a, &r);
+        if (r.ok) {
+            if (mac)
+                outf(s, "16 bytes from %s, icmp_seq=%d hlim=%d time=0.%03d ms\n", as, seq, r.ttl, 400 + (i * 37) % 300);
+            else
+                outf(s, "64 bytes from %s: icmp_seq=%d ttl=%d time=0.%03d ms\n", as, seq, r.ttl, 400 + (i * 37) % 300);
+            recv++;
+        } else if (r.unreachable || r.src_arp_fail) {
+            char f[48];
+            ip6_str(r.unreachable ? r.from6 : me, f, 0);
+            const char *why = r.src_arp_fail || r.code6 == 3 ? "Address unreachable" : "No route";
+            if (mac)
+                outf(s, "ping6: sendmsg: %s\n", why);
+            else
+                outf(s, "From %s icmp_seq=%d Destination unreachable: %s\n", f, seq, why);
+            errs++;
+        } else if (mac)
+            outf(s, "Request timeout for icmp_seq=%d\n", seq);
+    }
+    if (!said_count && !mac)
+        out(s, "^C\n");
+    outf(s, "\n--- %s ping%s statistics ---\n", target, mac ? "6" : "");
+    int loss = (count - recv) * 100 / count;
+    if (mac)
+        outf(s, "%d packets transmitted, %d packets received, %d.0%% packet loss\n", count, recv, loss);
+    else {
+        outf(s, "%d packets transmitted, %d received, ", count, recv);
+        if (errs)
+            outf(s, "+%d errors, ", errs);
+        outf(s, "%d%% packet loss, time %dms\n", loss, (count - 1) * 1001 + 3);
+    }
+}
+
+static void trace_v6(Session *s, const char *target, const uint8_t a[16])
+{
+    Device *d = s->dev;
+    char as[48];
+    ip6_str(a, as, 0);
+    outf(s, "traceroute6 to %s (%s), %d hops max, %d byte packets\n", target, as, d->os == OS_MAC ? 64 : 30,
+         d->os == OS_MAC ? 20 : 80);
+    PingResult r;
+    uint8_t hops[30][16];
+    net_trace6(d, a, &r, hops);
+    for (int h = 0; h < r.hops && h < 30; h++) {
+        if (!r.probes[h]) {
+            outf(s, "%2d  * * *\n", h + 1);
+            continue;
+        }
+        char hb[48];
+        ip6_str(hops[h], hb, 0);
+        outf(s, "%2d  %s (%s)  0.%03d ms  0.%03d ms  0.%03d ms\n", h + 1, hb, hb, 300 + h * 41, 317 + h * 41,
+             334 + h * 41);
+    }
+}
+
 static int resolve(Session *s, const char *target, uint32_t *ip, const char *errfmt)
 {
     uint32_t srv;
@@ -317,12 +400,15 @@ static void unix_ping(Session *s, char **t, int n)
 {
     Device *d = s->dev;
     int mac = d->os == OS_MAC, count = 4, said_count = 0;
+    int v6_only = !strcmp(t[0], "ping6");
     const char *target = NULL;
     for (int i = 1; i < n; i++) {
         if (!strcmp(t[i], "-c") && i + 1 < n) {
             count = atoi(t[++i]);
             said_count = 1;
-        } else if (t[i][0] != '-')
+        } else if (!strcmp(t[i], "-6"))
+            v6_only = 1;
+        else if (t[i][0] != '-')
             target = t[i];
     }
     if (!target) {
@@ -331,6 +417,16 @@ static void unix_ping(Session *s, char **t, int n)
         return;
     }
     count = count < 1 ? 1 : count > 100 ? 100 : count;
+    uint8_t a6[16];
+    if (ip6_parse(target, a6) == 0) {
+        ping_v6(s, target, a6, count, said_count);
+        return;
+    }
+    if (v6_only) {
+        outf(s, mac ? "ping6: cannot resolve %s: Unknown host\n" : "ping: %s: Address family for hostname not supported\n",
+             target);
+        return;
+    }
     uint32_t ip;
     if (resolve(s, target, &ip, mac ? "ping: cannot resolve %s: Unknown host\n"
                                     : "ping: %s: Name or service not known\n") < 0)
@@ -400,6 +496,11 @@ static void unix_traceroute(Session *s, char **t, int n)
     if (!target || target[0] == '-') {
         out(s, mac ? "usage: traceroute [-adDeFInrSvx] host [packetsize]\n"
                    : "Usage:\n  traceroute [ -46dFITnreAUDV ] host [ packetlen ]\n");
+        return;
+    }
+    uint8_t a6[16];
+    if (ip6_parse(target, a6) == 0) {
+        trace_v6(s, target, a6);
         return;
     }
     uint32_t ip;
@@ -991,9 +1092,9 @@ void pc_unix_run(Session *s, char **t, int n)
     }
     const char *c = t[0];
     char a[16];
-    if (!strcmp(c, "ping")) {
+    if (!strcmp(c, "ping") || !strcmp(c, "ping6")) {
         unix_ping(s, t, n);
-    } else if (!strcmp(c, "traceroute")) {
+    } else if (!strcmp(c, "traceroute") || !strcmp(c, "traceroute6")) {
         unix_traceroute(s, t, n);
     } else if (!strcmp(c, "dig")) {
         dig(s, t, n);

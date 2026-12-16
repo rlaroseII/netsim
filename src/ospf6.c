@@ -698,3 +698,23 @@ int sh_v6_ospf(Session *s, char **v, int n, int neg)
     }
     return 0;
 }
+
+int ospf6_hello(Device *d, int i, HelloInfo *h)
+{
+    long area;
+    if (!speaks(d, i, &area))
+        return 0;
+    memset(h, 0, sizeof *h);
+    h->rid = ospf6_rid(d);
+    h->area = (uint32_t)area;
+    h->hello = 10;
+    h->dead = 40;
+    h->prio = prio6(d, i);
+    h->ifid = i + 3;        /* as show ipv6 ospf neighbor numbers them */
+    my_role(d, i, &h->dr, &h->bdr, NULL, NULL);
+    End e[16];
+    int np = peers(d, i, e, 16);
+    for (int k = 0; k < np && h->nn < 16; k++)
+        h->nbr[h->nn++] = ospf6_rid(&LAB.devs[e[k].dev]);
+    return 1;
+}

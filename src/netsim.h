@@ -708,6 +708,31 @@ typedef struct {
     int nrole;              /* the neighbor's: 0 DROTHER, 1 DR, 2 BDR, 3 point-to-point */
 } OspfNbr;
 int ospf_neighbors(OspfNbr *out, int max);  /* every adjacency in the lab, both ways */
+
+/* what the timers send, for a capture (periodic.c makes the frames) */
+typedef struct {
+    uint32_t rid, area, mask;
+    uint32_t dr, bdr;       /* OSPFv2: the DR's and BDR's interface addresses; OSPFv3: their router IDs */
+    int hello, dead, prio, p2p, ifid;
+    uint32_t nbr[16];       /* the router IDs it has heard */
+    int nn;
+} HelloInfo;
+int ospf_hello(Device *d, int i, HelloInfo *h);     /* 1: interface i sends OSPF hellos */
+int ospf6_hello(Device *d, int i, HelloInfo *h);
+typedef struct {
+    int state;              /* HSRP: 16 Active, 8 Standby */
+    int num, prio, ver;
+    uint32_t vip;
+    uint8_t mac[6];         /* the source MAC: the virtual one for the active router or master */
+} GroupHello;
+int hsrp_hello(Device *d, int i, int g, GroupHello *h);   /* 1: the active or standby router */
+int vrrp_advert(Device *d, int i, int g, GroupHello *h);  /* 1: the master */
+typedef struct {
+    uint64_t root, bridge;
+    long cost;
+    int port, rapid, age;
+} BpduInfo;
+int stp_bpdu(Device *d, int i, int v, BpduInfo *b);       /* 1: port i sends BPDUs for VLAN v (designated) */
 int ospf_role(const Device *d, int i, uint32_t *dr, uint32_t *dr_ip, uint32_t *bdr, uint32_t *bdr_ip);
 void mac_str(const uint8_t *m, char *buf);   /* 0c00.1a2b.3c4d */
 

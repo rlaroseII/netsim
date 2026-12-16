@@ -104,7 +104,8 @@ IOS's layouts. A command IOS has and netsim does not simulate says so.
   `/release`), `ping`, `tracert`, `arp -a`, `nslookup`, `netsh` (IPv4,
   IPv6, DNS servers), `nslookup -type=`, `ssh`, `scp`, `telnet`, `curl`, Net-SNMP's `snmpget`,
   `snmpwalk`, `snmpset`; a PC that serves syslog keeps `syslog.txt`.
-- **Linux and macOS PCs** (`os linux` or `os mac` on the device line):
+- **Linux and macOS PCs** (`os linux` or `os mac` on the device line;
+  `ping` and `traceroute` take IPv6 addresses, and `ping6`/`traceroute6`):
   Linux's `ip addr|route|neigh|link` (and `-br`, `-6`), `ifconfig`,
   `hostname -I`, `/etc/resolv.conf`, `resolvectl`, `sudo dhclient [-v] [-r]`,
   `sudo ip addr add|del|flush`, `sudo ip route add|del default via`;
@@ -117,16 +118,16 @@ IOS's layouts. A command IOS has and netsim does not simulate says so.
 - **Packet captures**: IOS-XE's Embedded Packet Capture (`monitor capture
   NAME interface IF both|in|out`, `match any`, `start`, `stop`, `clear`,
   `export flash:NAME.pcap`, `show monitor capture NAME buffer
-  brief|detailed|dump`), and the host's `netsim capture` on any port of any
-  device, a PC's `eth0` included (see below).
+  brief|detailed|dump [display-filter "FILTER"]`), and the host's `netsim
+  capture` on any port of any device, a PC's `eth0` included (see below).
 
 Cables can be moved while a lab runs: `netsim unplug DEV PORT` and
 `netsim plug DEV PORT DEV PORT`.
 
 Not simulated: EIGRP, RIP, BGP, IPv6 access lists, DHCPv6, GLBP,
 wireless controllers (none is configured in the CCNA), TFTP and FTP copies.
-A capture does not see the protocols' own timers (OSPF hellos, HSRP, STP
-BPDUs, CDP) or IPv6. OSPFv3 keeps one path per prefix
+A capture does not see LACP or PAgP, DTP, VTP, or OSPF's database exchange
+(only its hellos). OSPFv3 keeps one path per prefix
 (no equal-cost pair), and VRRP has no object tracking. A switch with
 spanning tree off for a VLAN floods the BPDUs it gets, as real ones do, so
 the switches around it still see each other (and one that hears its own
@@ -154,7 +155,7 @@ end
 ```
 
 `at X Y` places a device in the diagram (columns, rows). A PC's line also
-takes `ip A/P`, `gw`, `dns`, `dhcp`, `ipv6 A/P`, `gw6`, `serve` and
+takes `ip A/P`, `gw`, `dns`, `dhcp`, `ip6 A/P`, `gw6`, `serve` and
 `os windows|linux|mac` (Windows unless it says). A `config`
 block is IOS configuration, typed in global configuration mode, until
 `end`.
@@ -184,6 +185,7 @@ netsim capture show                    # a line a frame, as tshark prints them
 netsim capture show -V -c 2            # every field (tshark -V)
 netsim capture show -x -Y "icmp"       # the bytes; -Y takes Wireshark's filters, last
 netsim capture save ping.pcap          # open it in Wireshark
+netsim capture wait 60                 # let a minute pass on the captures' clock
 netsim capture list | stop | clear
 ```
 
@@ -192,10 +194,24 @@ carries: ARP, IPv4 with each hop's TTL, ICMP (echo, unreachable, time
 exceeded), UDP (DHCP's Discover/Offer/Request/ACK and a relay's unicast
 legs, DNS questions and answers, syslog messages) and TCP (the handshake, a
 refusal's reset, HTTP, TLS's hellos, Telnet's login in the clear and SSH's
-key exchange and sealed packets), with 802.1Q tags on trunks. A router that
-has to ARP for the next hop drops the packet that was waiting, as IOS does,
-and the capture shows it. Filters: `arp`, `icmp`, `udp`, `tcp`, `dns`,
-`dhcp`, `http`, `telnet`, `ssh`, `tls`, `syslog`, `vlan`, `ip.addr==`,
+key exchange and sealed packets), with 802.1Q tags on trunks. IPv6: ping
+and traceroute, Neighbor Solicitations and Advertisements, router
+advertisements. A router that has to ARP for the next hop drops the packet
+that was waiting, as IOS does, and the capture shows it.
+
+It also records what the protocols' timers send, from their state at the
+time: spanning tree's BPDUs every 2 seconds (IEEE's, and PVST+'s per VLAN
+on a trunk, tagged; RST BPDUs in rapid-pvst; none from a root or blocked
+port, or one with BPDU filter), HSRP hellos every 3 (the active router from
+the virtual MAC), VRRP advertisements every second (the master only), OSPF
+and OSPFv3 hellos every hello interval (none from a passive interface),
+LLDP every 30, CDP every 60, and router advertisements every 200 (RA guard
+stops them). The first of each comes within 2 seconds of the start; `wait`
+moves the clock on without waiting.
+
+Filters: `arp`, `icmp`, `udp`, `tcp`, `dns`, `dhcp`, `http`, `telnet`,
+`ssh`, `tls`, `syslog`, `vlan`, `stp`, `cdp`, `lldp`, `ospf`, `hsrp`,
+`vrrp`, `ipv6`, `icmpv6`, `ip.addr==`,
 `ip.src==`, `ip.dst==`, `tcp.port==`, `udp.port==`, `vlan.id==`, `ip.ttl==`,
 `icmp.type==`, `arp.opcode==`, joined with `&&`, `||`, `!`.
 

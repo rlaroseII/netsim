@@ -319,3 +319,17 @@ int sh_vrrp(Session *s, char **v, int n, int neg)
     }
     return 0;
 }
+
+int vrrp_advert(Device *d, int i, int g, GroupHello *h)
+{
+    const Iface *f = &d->ifs[i];
+    if (d->type != DEV_ROUTER || !f->vrrp[g].used || role(d, i, g, NULL, NULL) != V_MASTER)
+        return 0;
+    h->state = 0;
+    h->num = f->vrrp[g].num;
+    h->prio = prio_of(d, i, g);
+    h->ver = 2;
+    h->vip = f->vrrp[g].vip;
+    vmac(f, g, h->mac);
+    return 1;
+}

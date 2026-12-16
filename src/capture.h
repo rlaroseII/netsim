@@ -30,6 +30,17 @@ typedef struct {
     int tcp_len;
 } CapCtx;
 
+/* an IPv6 packet about to be sent: what it carries */
+typedef struct {
+    uint8_t src[16];
+    int type, code;         /* ICMPv6 type and code; type 0: a UDP probe (traceroute) */
+    int id, seq, os;        /* an echo's identifier, sequence and sender's system (its data) */
+    int sport, dport;
+    uint8_t isrc[16], idst[16];     /* an error's quoted packet */
+    int itype, isport, idport, ihl;
+} Cap6;
+extern Cap6 cap6;
+
 enum { TH_FIN = 1, TH_SYN = 2, TH_RST = 4, TH_PSH = 8, TH_ACK = 16 };
 
 extern CapCtx capx;
@@ -45,6 +56,9 @@ void cap_payload_clear(void);
 /* frames, as bytes: each returns the length */
 int cap_ip_frame(uint8_t *b, const uint8_t *dmac, const uint8_t *smac, const Packet *p, int ttl);
 int cap_arp_frame(uint8_t *b, int op, const uint8_t *smac, uint32_t sip, const uint8_t *tmac, uint32_t tip);
+int cap_ip6_frame(uint8_t *b, const uint8_t *dmac, const uint8_t *smac, const uint8_t src[16], const uint8_t dst[16],
+                  int hlim, int nh, const uint8_t *pl, int plen, int tclass);
+int cap_v6_packet(uint8_t *b, const uint8_t *dmac, const uint8_t *smac, const uint8_t dst[16], int hlim);  /* from cap6 */
 int cap_udp_frame(uint8_t *b, const uint8_t *dmac, const uint8_t *smac, uint32_t src, uint32_t dst, int ttl,
                   int sport, int dport, const uint8_t *data, int len);
 
@@ -59,7 +73,12 @@ int c_moncap(Session *s, char **v, int n, int neg);
 int sh_moncap(Session *s, char **v, int n, int neg);
 int c_moncap_no(Session *s, char **v, int n, int neg);
 
+/* periodic.c: the frames the protocols' timers send that cross a port, in a window of time */
+typedef void (*CapEmit)(void *ctx, double t, const CapPt *pt, const uint8_t *fr, int len);
+void cap_periodic(int dev, int port, double from, double to, CapEmit emit, void *ctx);
+
 /* net.c: sending what a capture should see */
+int net_flood_pts(Device *d, int i, int ra, CapPt *pts, int max);
 extern TcpConn net_last_conn;
 extern int net_echo_seq;        /* the next echo's sequence number, when the pinger counts (0: netsim does) */
 void net_tcp_send(TcpConn *c, int from_server, int flags, const void *data, int len);

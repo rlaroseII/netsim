@@ -423,3 +423,23 @@ int sh_standby(Session *s, char **v, int n, int neg)
     }
     return 0;
 }
+
+int hsrp_hello(Device *d, int i, int g, GroupHello *h)
+{
+    const Iface *f = &d->ifs[i];
+    if (d->type != DEV_ROUTER || !f->hsrp[g].used)
+        return 0;
+    int r = role(d, i, g, NULL, NULL, NULL);
+    if (r != H_ACTIVE && r != H_STANDBY)
+        return 0;
+    h->state = r == H_ACTIVE ? 16 : 8;
+    h->num = f->hsrp[g].num;
+    h->prio = eff_prio(d, i, g);
+    h->ver = f->hsrp_ver == 2 ? 2 : 1;
+    h->vip = f->hsrp[g].vip;
+    if (r == H_ACTIVE)
+        vmac(f, g, h->mac);
+    else
+        memcpy(h->mac, f->kind == IF_SUB ? d->ifs[f->parent].mac : f->mac, 6);
+    return 1;
+}

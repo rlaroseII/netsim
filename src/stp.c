@@ -939,3 +939,22 @@ int psec_allow(Device *d, int i, const uint8_t *mac, int vlan)
     lab_changed();
     return 0;
 }
+
+int stp_bpdu(Device *d, int i, int v, BpduInfo *b)
+{
+    int a = dev_index(d);
+    if (!runs(d, v) || a >= 64 || !stp_port(d, i, v) || filtered(d, i))
+        return 0;
+    if (d->ifs[i].chan && ec_bundled(d, i) && ec_primary(d, d->ifs[i].chan) != i)
+        return 0;           /* a bundle sends on one member */
+    Tree *t = compute(v);
+    if (t->role[a][i] != R_DESG)
+        return 0;
+    b->root = t->root[a];
+    b->bridge = bid(a, v);
+    b->cost = t->cost[a];
+    b->port = d->ifs[i].stp_prio << 8 | (port_num(d, i) & 255);
+    b->rapid = d->stp_rapid;
+    b->age = t->cost[a] ? 1 : 0;
+    return 1;
+}

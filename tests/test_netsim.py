@@ -1,6 +1,6 @@
 """netsim's tests: the IOS behaviour a CCNA student meets, checked against
 what IOS documents and prints. Run: python3 tests/test_netsim.py"""
-import os, subprocess, sys, tempfile, time, unittest
+import os, shutil, subprocess, sys, tempfile, time, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -2389,6 +2389,10 @@ class Captures(unittest.TestCase):
         self.assertRegex(out, r'192\.168\.1\.10 +-> +192\.168\.1\.1 +0  BE   ICMP')
         self.assertIn('Status : Inactive', ex('R1', 'show monitor capture CAP'))
         self.assertIn('Time to Live: 255', ex('R1', 'show monitor capture CAP buffer detailed'))
+        out = ex('R1', 'show monitor capture CAP buffer brief display-filter "icmp"')
+        self.assertIn('ICMP', out)
+        self.assertNotIn('ARP', out)
+        self.assertIn('Invalid display filter', ex('R1', 'show monitor capture CAP buffer display-filter "nope"'))
         self.assertIn('Exported Successfully', ex('R1', 'monitor capture CAP export flash:cap.pcap'))
         self.assertIn('cap.pcap', ex('R1', 'dir flash:'))
         ex('R1', 'no monitor capture CAP')
@@ -2398,7 +2402,7 @@ class Captures(unittest.TestCase):
         ex('R1', 'conf t', 'ntp server 10.2.2.100', 'end')
         ns('capture', 'start', 'R1', 'Gi0/0')
         ex('R1', 'show ntp associations', 'show ntp status')
-        self.assertIn('no frames captured yet', ns('capture', 'show'))
+        self.assertIn('no frames match', ns('capture', 'show', '-Y', 'udp.port==123'))
 
 
 class CaptureTrunk(unittest.TestCase):
@@ -2417,6 +2421,187 @@ class CaptureTrunk(unittest.TestCase):
         ns('capture', 'start', 'PC1', 'eth0')
         self.assertNotIn('802.1Q', ns('capture', 'show', '-V') or '')
         ns('capture', 'clear')
+
+
+TIMERS_LAB = """lab per
+device R1 router at 0 0
+device R2 router at 30 0
+device SW1 switch at 0 8
+device SW2 switch at 30 8
+device PC1 pc at 0 16 os linux ip 192.168.1.10/24 gw 192.168.1.254 ip6 2001:db8:1::10/64 gw6 2001:db8:1::1
+link R1 Gi0/0 R2 Gi0/0
+link R1 Gi0/1 SW1 Gi0/1
+link R2 Gi0/1 SW2 Gi0/1
+link SW1 Gi0/2 SW2 Gi0/2
+link SW1 Fa0/1 PC1 eth0
+config R1
+hostname R1
+ipv6 unicast-routing
+lldp run
+interface GigabitEthernet0/0
+ ip address 10.0.12.1 255.255.255.248
+ ipv6 address 2001:db8:12::1/64
+ ipv6 ospf 1 area 0
+ vrrp 5 ip 10.0.12.5
+ vrrp 5 priority 120
+ no shutdown
+interface GigabitEthernet0/1
+ ip address 192.168.1.1 255.255.255.0
+ ipv6 address 2001:db8:1::1/64
+ ipv6 ospf 1 area 0
+ standby 1 ip 192.168.1.254
+ standby 1 priority 110
+ standby 1 preempt
+ no shutdown
+router ospf 1
+ router-id 1.1.1.1
+ network 10.0.12.0 0.0.0.7 area 0
+ network 192.168.1.0 0.0.0.255 area 0
+ipv6 router ospf 1
+ router-id 1.1.1.1
+end
+config R2
+hostname R2
+ipv6 unicast-routing
+lldp run
+interface GigabitEthernet0/0
+ ip address 10.0.12.2 255.255.255.248
+ ipv6 address 2001:db8:12::2/64
+ ipv6 ospf 1 area 0
+ vrrp 5 ip 10.0.12.5
+ no shutdown
+interface GigabitEthernet0/1
+ ip address 192.168.1.2 255.255.255.0
+ ipv6 address 2001:db8:1::2/64
+ ipv6 ospf 1 area 0
+ standby 1 ip 192.168.1.254
+ no shutdown
+router ospf 1
+ router-id 2.2.2.2
+ network 10.0.12.0 0.0.0.7 area 0
+ network 192.168.1.0 0.0.0.255 area 0
+ipv6 router ospf 1
+ router-id 2.2.2.2
+end
+config SW1
+hostname SW1
+vlan 10
+interface GigabitEthernet0/2
+ switchport mode trunk
+end
+config SW2
+hostname SW2
+vlan 10
+interface GigabitEthernet0/2
+ switchport mode trunk
+end
+"""
+
+
+class CaptureTimers(unittest.TestCase):
+    """What the protocols' timers send: BPDUs, CDP, LLDP, OSPF, HSRP, VRRP, RAs; and IPv6."""
+
+    def setUp(self):
+        lab(TIMERS_LAB)
+        ns('capture', 'clear')
+
+    def count(self, out, text):
+        return sum(text in l for l in out.splitlines())
+
+    def test_access_port(self):
+        ns('capture', 'start', 'PC1', 'eth0')
+        ns('capture', 'wait', '20')
+        out = ns('capture', 'show')
+        self.assertGreaterEqual(self.count(out, 'STP       60 Conf. Root = 32768/1/00:1b:54:62:40:00  Cost = 0  Port = 0x8001'), 10)
+        self.assertIn('CDP', out)
+        self.assertIn('Device ID: SW1  Port ID: FastEthernet0/1', out)
+        self.assertIn('192.168.1.1 → 224.0.0.2       HSRP      62 Hello (state Active)', out)
+        self.assertIn('192.168.1.2 → 224.0.0.2       HSRP      62 Hello (state Standby)', out)
+        self.assertEqual(self.count(out, '192.168.1.1 → 224.0.0.5       OSPF      82 Hello Packet'), 2)
+        self.assertIn('ff02::5', out)
+        out = ns('capture', 'show', '-V', '-c', '1', '-Y', 'hsrp')
+        self.assertIn('Source: 00:00:0c:07:ac:01', out)     # the active router: the virtual MAC
+        self.assertIn('Virtual IP Address: 192.168.1.254', out)
+        out = ns('capture', 'show', '-V', '-c', '1', '-Y', 'ospf && ip')
+        self.assertIn('Active Neighbor: 2.2.2.2', out)
+        self.assertIn('Time to Live: 1', out)
+
+    def test_trunk_pvst(self):
+        ns('capture', 'start', 'SW1', 'Gi0/2')
+        ns('capture', 'wait', '4')
+        out = ns('capture', 'show', '-V', '-Y', 'vlan.id==10 && stp')
+        self.assertIn('PID: PVSTP+ (0x010b)', out)
+        self.assertIn('Originating VLAN (PVID): 10', out)
+        out = ns('capture', 'show', '-Y', 'stp')
+        self.assertNotIn('00:1b:54:63', out)       # SW2's end is its root port: it sends none
+        self.assertNotIn('/1002/', out)
+        ex('SW1', 'conf t', 'spanning-tree mode rapid-pvst', 'end')
+        ns('capture', 'wait', '2')
+        self.assertIn('RST. Root', ns('capture', 'show', '-Y', 'stp'))
+        ex('SW1', 'conf t', 'int g0/2', 'spanning-tree bpdufilter enable', 'end')
+        ns('capture', 'clear')
+        ns('capture', 'start', 'SW1', 'Gi0/2')
+        ns('capture', 'wait', '6')
+        out = ns('capture', 'show', '-Y', 'stp')
+        self.assertNotIn('00:1b:54:62', out)        # the filter: SW1 sends none ...
+        self.assertIn('Root = 32768/1/00:1b:54:63:40:00', out)     # ... so SW2 hears none, and calls itself root
+
+    def test_router_link(self):
+        ns('capture', 'start', 'R1', 'Gi0/0')
+        ns('capture', 'wait', '61')
+        out = ns('capture', 'show')
+        self.assertGreaterEqual(self.count(out, '10.0.12.1 → 224.0.0.18      VRRP      60 Announcement (v2)'), 60)
+        self.assertNotIn('10.0.12.2 → 224.0.0.18', out)    # the backup is quiet
+        self.assertEqual(self.count(out, 'LLDP'), 6)
+        self.assertIn('MA/00:1e:13:60:00:01 IN/Gi0/0 120 SysN=R1', out)
+        self.assertEqual(self.count(out, 'Device ID: R2  Port ID: GigabitEthernet0/0'), 2)
+        self.assertIn('fe80::21e:13ff:fe61:1 → ff02::5', out)
+        ex('R1', 'conf t', 'no cdp run', 'router ospf 1', 'passive-interface g0/0', 'end')
+        ns('capture', 'wait', '61')
+        out = ns('capture', 'show')
+        self.assertEqual(self.count(out, 'Device ID: R1'), 2)    # none after no cdp run
+        late = [l for l in out.splitlines() if float(l.split()[1]) > 62]
+        self.assertFalse([l for l in late if '10.0.12.1 → 224.0.0.5' in l])
+        self.assertTrue([l for l in late if '10.0.12.2 → 224.0.0.5' in l])
+
+    def test_ipv6(self):
+        ns('capture', 'start', 'PC1', 'eth0')
+        out = ex('PC1', 'ping -c 2 2001:db8:12::2', 'traceroute 2001:db8:12::2', 'ping -c 1 2001:db8:99::1')
+        self.assertIn('64 bytes from 2001:db8:12::2: icmp_seq=1', out)
+        out = ns('capture', 'show', '-Y', 'icmpv6')
+        self.assertIn('Neighbor Solicitation for 2001:db8:1::1 from 00:50:79:64:00:01', out)
+        self.assertIn('Neighbor Advertisement 2001:db8:1::1 (rtr, sol, ovr) is at 00:1e:13:60:00:02', out)
+        self.assertIn('Echo (ping) request id=0x2f41, seq=1, hop limit=64', out)
+        self.assertIn('Time Exceeded (hop limit exceeded in transit)', out)
+        self.assertIn('Destination Unreachable (Port unreachable)', out)
+        self.assertIn('Destination Unreachable (no route to destination)', out)
+        self.assertIn('Router Advertisement from 00:1e:13:60:00:02', out)
+        out = ns('capture', 'show', '-V', '-c', '1', '-Y', 'icmpv6 && !ospf')
+        self.assertIn('Next Header: ICMPv6 (58)', out)
+        ns('capture', 'wait', '200')
+        self.assertEqual(self.count(ns('capture', 'show', '-Y', 'icmpv6'), 'Router Advertisement from 00:1e:13:60:00:02'), 2)
+        out = ns('capture', 'show', '-V', '-c', '1', '-Y', 'icmpv6')
+        self.assertIn('ICMPv6 Option (Prefix information : 2001:db8:1::/64)', ns('capture', 'show', '-V', '-Y', 'icmpv6'))
+
+    def test_wait(self):
+        self.assertIn('no capture is running', ns('capture', 'wait', '5'))
+        ns('capture', 'start', 'PC1', 'eth0')
+        self.assertIn('seconds on', ns('capture', 'wait', '5'))
+        self.assertIn('capture wait SECONDS', ns('capture', 'wait', '0'))
+
+    @unittest.skipUnless(shutil.which('tshark'), 'tshark is not installed')
+    def test_wireshark_reads_it(self):
+        for dev, port in (('SW1', 'Gi0/2'), ('R1', 'Gi0/0'), ('PC1', 'eth0')):
+            ns('capture', 'start', dev, port)
+        ns('capture', 'wait', '61')
+        ex('PC1', 'ping -c 1 2001:db8:12::2')
+        for dev, port in (('SW1', 'Gi0/2'), ('R1', 'Gi0/0'), ('PC1', 'eth0')):
+            path = os.path.join(TMP, '%s.pcap' % dev)
+            ns('capture', 'save', path, dev, port)
+            out = subprocess.run(['tshark', '-r', path, '-q', '-z', 'expert,warn'], capture_output=True,
+                                 text=True).stdout
+            self.assertNotIn('Malformed', out, dev)
+            self.assertNotIn('Bad checksum', out, dev)
 
 
 class Diagram(unittest.TestCase):
