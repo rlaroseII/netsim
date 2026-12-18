@@ -2298,6 +2298,51 @@ class Captures(unittest.TestCase):
         self.assertNotIn('→', out)                 # -V: the fields, not the summary line
         self.assertIn('0000  00 1e 13 60 00 02 00 50  79 64 00 01 08 00 45 00   ...`...Pyd....E.', ns('capture', 'show', '-x', '-Y', 'icmp'))
 
+    def test_capture_filter(self):
+        """-f: tcpdump's capture filter decides what is kept (pcap-filter's syntax)"""
+        self.assertIn('keeping only: icmp or arp', ns('capture', 'start', 'LIN1', 'eth0', '-f', 'icmp or arp'))
+        ex('LIN1', 'ping -c 1 192.168.1.1', 'dig www.example.com')
+        out = ns('capture', 'show')
+        self.assertIn('Echo (ping) request', out)
+        self.assertIn('ARP', out)
+        self.assertNotIn('DNS', out)
+        self.assertNotIn('STP', out)                 # the timers' frames are filtered too
+        self.assertIn('filter: icmp or arp', ns('capture', 'list'))
+        ns('capture', 'start', 'LIN1', 'eth0', '-f', 'udp port 53 and host 10.2.2.100')
+        ex('LIN1', 'ping -c 1 192.168.1.1', 'dig www.example.com')
+        out = ns('capture', 'show')
+        self.assertIn('Standard query', out)
+        self.assertNotIn('ICMP', out)
+        ns('capture', 'start', 'LIN1', 'eth0', '-f', 'host 10.9.9.9 or 192.168.1.1')     # "or B": host again
+        ex('LIN1', 'ping -c 1 192.168.1.1', 'dig www.example.com')
+        out = ns('capture', 'show')
+        self.assertIn('Echo (ping) reply', out)
+        self.assertNotIn('DNS', out)
+        ns('capture', 'start', 'LIN1', 'eth0', '-f', 'tcp[tcpflags] & (tcp-syn|tcp-ack) == tcp-syn')
+        ex('LIN1', 'curl http://web.example.com/')
+        out = ns('capture', 'show')
+        self.assertIn('[SYN]', out)
+        self.assertNotIn('SYN, ACK', out)
+        self.assertNotIn('HTTP', out)
+        ns('capture', 'start', 'LIN1', 'eth0', '-f', 'not port 53 and not arp and not stp and not ether multicast')
+        ex('LIN1', 'dig www.example.com', 'ping -c 1 192.168.1.1')
+        out = ns('capture', 'show')
+        self.assertNotIn('DNS', out)
+        self.assertIn('ICMP', out)
+        for bad, why in (('hst 10.0.0.1', 'would not take "hst"'), ('port', 'need a value'),
+                         ('(udp', 'a ( with no )'), ('host web01', 'does not look names up'),
+                         ('tcp[tcpflags] & tcp-syn', 'a comparison'), ('port 53 53', 'follows the end')):
+            self.assertIn(why, ns('capture', 'start', 'LIN1', 'eth0', '-f', bad), bad)
+
+    def test_syn_retries_wait(self):
+        """a connection whose first SYNs die while routers ARP: retried after 1 s, then 2"""
+        ns('capture', 'start', 'LIN1', 'eth0', '-f', 'tcp')
+        ex('LIN1', 'curl http://10.2.2.100/')
+        syns = [l for l in ns('capture', 'show').splitlines() if '[SYN]' in l]
+        times = [float(l.split()[1]) for l in syns]
+        self.assertGreaterEqual(len(times), 2)
+        self.assertAlmostEqual(times[1] - times[0], 1.0, places=2)
+
     def test_router_drops_while_it_arps(self):
         ns('capture', 'start', 'R2', 'Gi0/0')
         ns('capture', 'start', 'R2', 'Gi0/1')

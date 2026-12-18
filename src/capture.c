@@ -49,6 +49,7 @@ typedef struct {
     double stopped;         /* when it stopped (seconds since start) */
     int unsorted;
     long serial;            /* the order captures were started */
+    char bpf[256];          /* the host's capture: tcpdump's filter for what it keeps ("" all) */
 } Capture;
 
 #define NCAP 8
@@ -106,6 +107,8 @@ void cap_payload_clear(void)
     capx.tcp_len = 0;
 }
 
+static int bpf_keeps(const char *bpf, const uint8_t *b, int len);
+
 /* a frame into c's buffer at time t: padded to Ethernet's minimum, tagged if the wire tags it */
 static void add_frame(Capture *c, double t, int out, int tag, const uint8_t *frame, int len)
 {
@@ -127,6 +130,10 @@ static void add_frame(Capture *c, double t, int out, int tag, const uint8_t *fra
                 at = 16;
             }
             memcpy(b + at, frame + 12, (size_t)len - 12);
+            if (c->bpf[0] && !bpf_keeps(c->bpf, b, total)) {
+                free(b);                    /* (the capture filter leaves it out) */
+                return;
+            }
             if (c->n == c->cap) {
                 c->cap = c->cap ? c->cap * 2 : 64;
                 c->f = xrealloc(c->f, (size_t)c->cap * sizeof *c->f);
@@ -2027,6 +2034,490 @@ static int filter_ok(const char *filter)
     return 1;
 }
 
+/* --- tcpdump's capture filters (pcap-filter) ------------------------------------------------------ */
+
+/*
+ * The part of pcap-filter(7) people type: [src|dst] host A, [src|dst] net
+ * A/P (or A mask M), [tcp|udp] [src|dst] port N, portrange A-B, ether
+ * [src|dst] host MAC, ether broadcast, broadcast, multicast, the protocols
+ * (ether ip ip6 arp tcp udp icmp icmp6 stp), vlan [N], less N, greater N,
+ * tcp[tcpflags] and icmp[icmptype] (or [N]) with & and a comparison, the
+ * tcp-syn... and icmp-echo... names; not, and, or (and and or the same
+ * precedence, left to right, as tcpdump), parentheses, and an address or
+ * number alone after and/or repeating the last qualifier ("host A or B").
+ */
+enum { BQ_ANY, BQ_SRC, BQ_DST };
+enum { BK_HOST, BK_NET, BK_PORT, BK_RANGE, BK_EHOST };
+
+typedef struct {
+    char tok[64][48];
+    int n, at, err;
+    char why[120];
+    int kind, dir, proto;   /* the last primitive's qualifiers, for "or B" */
+    const Dec *d;
+} Bpf;
+
+static void bpf_tokens(Bpf *x, const char *s)
+{
+    x->n = 0;
+    while (*s && x->n < 64) {
+        while (*s == ' ' || *s == '\t')
+            s++;
+        if (!*s)
+            break;
+        char *o = x->tok[x->n];
+        size_t k = 0;
+        if (strchr("()!&|=<>", *s)) {
+            o[k++] = *s;
+            if ((s[0] == '&' && s[1] == '&') || (s[0] == '|' && s[1] == '|') || ((s[0] == '!' || s[0] == '=' ||
+                s[0] == '<' || s[0] == '>') && s[1] == '='))
+                o[k++] = *++s;
+            s++;
+        } else {
+            int depth = 0;          /* tcp[tcpflags]: one word */
+            while (*s && k + 1 < 48 && (depth || !strchr(" \t()!&|=<>", *s))) {
+                if (*s == '[')
+                    depth++;
+                else if (*s == ']')
+                    depth--;
+                o[k++] = *s++;
+            }
+            if (k + 1 >= 48)
+                while (*s && !strchr(" \t()", *s))
+                    s++;
+        }
+        o[k] = '\0';
+        x->n++;
+    }
+}
+
+static const char *bpf_peek(Bpf *x)
+{
+    return x->at < x->n ? x->tok[x->at] : "";
+}
+
+static int bpf_is(Bpf *x, const char *w)
+{
+    if (strcmp(bpf_peek(x), w))
+        return 0;
+    x->at++;
+    return 1;
+}
+
+static void bpf_fail(Bpf *x, const char *why)
+{
+    if (!x->err)
+        snprintf(x->why, sizeof x->why, "%s", why);
+    x->err = 1;
+}
+
+static int bpf_num(const char *s, long *v)
+{
+    char *e;
+    *v = strtol(s, &e, 0);
+    return *s && !*e;
+}
+
+static int bpf_mac(const char *s, uint8_t m[6])
+{
+    unsigned a[6];
+    if (sscanf(s, "%x:%x:%x:%x:%x:%x", &a[0], &a[1], &a[2], &a[3], &a[4], &a[5]) != 6)
+        return -1;
+    for (int i = 0; i < 6; i++)
+        m[i] = (uint8_t)a[i];
+    return 0;
+}
+
+static int bpf_port_ok(const Dec *d, int proto, int dir, int lo, int hi)
+{
+    if (!(d->ip || d->ip6) || (d->proto != P_TCP && d->proto != P_UDP) || (proto && d->proto != proto))
+        return 0;
+    int s = d->sport >= lo && d->sport <= hi, t = d->dport >= lo && d->dport <= hi;
+    return dir == BQ_SRC ? s : dir == BQ_DST ? t : s || t;
+}
+
+/* host, net, port and the rest after their qualifiers: `w` the value */
+static int bpf_value(Bpf *x, const char *w)
+{
+    const Dec *d = x->d;
+    if (x->kind == BK_HOST) {
+        uint32_t a;
+        uint8_t a6[16];
+        if (ip_parse(w, &a) == 0) {
+            if (!d->ip && !d->arp)
+                return 0;
+            uint32_t s = d->src, t = d->dst;
+            if (d->arp) {           /* ARP's sender and target addresses */
+                s = get32(d->b + d->l3 + 14);
+                t = get32(d->b + d->l3 + 24);
+            }
+            return x->dir == BQ_SRC ? s == a : x->dir == BQ_DST ? t == a : s == a || t == a;
+        }
+        if (ip6_parse(w, a6) == 0) {
+            if (!d->ip6)
+                return 0;
+            int s = !memcmp(d->src6, a6, 16), t = !memcmp(d->dst6, a6, 16);
+            return x->dir == BQ_SRC ? s : x->dir == BQ_DST ? t : s || t;
+        }
+        bpf_fail(x, "host takes an address (netsim does not look names up): host 10.0.0.5");
+        return 0;
+    }
+    if (x->kind == BK_EHOST) {
+        uint8_t m[6];
+        if (bpf_mac(w, m) < 0) {
+            bpf_fail(x, "ether host takes a MAC address: ether host 00:50:79:66:68:00");
+            return 0;
+        }
+        int s = !memcmp(d->smac, m, 6), t = !memcmp(d->dmac, m, 6);
+        return x->dir == BQ_SRC ? s : x->dir == BQ_DST ? t : s || t;
+    }
+    if (x->kind == BK_NET) {
+        char a[48];
+        snprintf(a, sizeof a, "%s", w);
+        int bits = 32;
+        char *sl = strchr(a, '/');
+        if (sl) {
+            *sl = '\0';
+            long b;
+            if (!bpf_num(sl + 1, &b) || b < 0 || b > 32) {
+                bpf_fail(x, "net takes NET/PREFIX: net 10.0.0.0/8");
+                return 0;
+            }
+            bits = (int)b;
+        } else if (bpf_is(x, "mask")) {
+            uint32_t m;
+            if (ip_parse(bpf_peek(x), &m) != 0) {
+                bpf_fail(x, "net A mask M: net 10.0.0.0 mask 255.0.0.0");
+                return 0;
+            }
+            x->at++;
+            bits = 0;
+            while (bits < 32 && (m & (0x80000000u >> bits)))
+                bits++;
+        } else {
+            int dots = 0;           /* net 10.1: as many bytes as are given */
+            for (const char *q = a; *q; q++)
+                dots += *q == '.';
+            bits = 8 * (dots + 1);
+            while (dots++ < 3)
+                strcat(a, ".0");
+        }
+        uint32_t n;
+        if (ip_parse(a, &n) != 0) {
+            bpf_fail(x, "net takes NET/PREFIX: net 10.0.0.0/8");
+            return 0;
+        }
+        uint32_t mask = bits ? 0xffffffffu << (32 - bits) : 0;
+        if (!d->ip)
+            return 0;
+        int s = (d->src & mask) == (n & mask), t = (d->dst & mask) == (n & mask);
+        return x->dir == BQ_SRC ? s : x->dir == BQ_DST ? t : s || t;
+    }
+    long lo, hi;
+    if (x->kind == BK_RANGE) {
+        char a[48];
+        snprintf(a, sizeof a, "%s", w);
+        char *dash = strchr(a, '-');
+        if (!dash) {
+            bpf_fail(x, "portrange takes A-B: portrange 6000-6010");
+            return 0;
+        }
+        *dash = '\0';
+        if (!bpf_num(a, &lo) || !bpf_num(dash + 1, &hi) || lo < 0 || hi > 65535 || lo > hi) {
+            bpf_fail(x, "portrange takes A-B: portrange 6000-6010");
+            return 0;
+        }
+    } else {
+        static const struct { const char *n; int p; } named[] = {
+            { "ssh", 22 }, { "telnet", 23 }, { "smtp", 25 }, { "domain", 53 }, { "bootps", 67 },
+            { "bootpc", 68 }, { "tftp", 69 }, { "http", 80 }, { "ntp", 123 }, { "snmp", 161 },
+            { "https", 443 }, { "syslog", 514 }, { NULL, 0 } };
+        int ok = bpf_num(w, &lo);
+        for (int k = 0; !ok && named[k].n; k++)
+            if (!strcmp(w, named[k].n)) {
+                lo = named[k].p;
+                ok = 1;
+            }
+        if (!ok || lo < 0 || lo > 65535) {
+            bpf_fail(x, "port takes a number (or http, domain, ssh...): port 53");
+            return 0;
+        }
+        hi = lo;
+    }
+    return bpf_port_ok(d, x->proto, x->dir, (int)lo, (int)hi);
+}
+
+static long bpf_named(const char *w)
+{
+    static const struct { const char *n; long v; } N[] = {
+        { "tcp-fin", 1 }, { "tcp-syn", 2 }, { "tcp-rst", 4 }, { "tcp-push", 8 }, { "tcp-ack", 16 },
+        { "tcp-urg", 32 }, { "icmp-echoreply", 0 }, { "icmp-unreach", 3 }, { "icmp-redirect", 5 },
+        { "icmp-echo", 8 }, { "icmp-timxceed", 11 }, { NULL, 0 } };
+    for (int k = 0; N[k].n; k++)
+        if (!strcmp(w, N[k].n))
+            return N[k].v;
+    long v;
+    return bpf_num(w, &v) ? v : -1;
+}
+
+/* a value: N, a name, or (a|b|...) */
+static long bpf_bits(Bpf *x)
+{
+    long v = 0;
+    if (bpf_is(x, "(")) {
+        do {
+            long k = bpf_named(bpf_peek(x));
+            if (k < 0) {
+                bpf_fail(x, "tcp[tcpflags] & (tcp-syn|tcp-ack) == tcp-syn");
+                return 0;
+            }
+            x->at++;
+            v |= k;
+        } while (bpf_is(x, "|"));
+        if (!bpf_is(x, ")"))
+            bpf_fail(x, "a ( with no )");
+        return v;
+    }
+    v = bpf_named(bpf_peek(x));
+    if (v < 0)
+        bpf_fail(x, "tcp[tcpflags] & tcp-rst != 0");
+    x->at++;
+    return v;
+}
+
+/* tcp[tcpflags], tcp[13], icmp[icmptype], icmp[0]: & MASK, then a comparison */
+static int bpf_access(Bpf *x, const char *w)
+{
+    const Dec *d = x->d;
+    long v = -1;
+    int tcp = !strncmp(w, "tcp[", 4);
+    const char *in = strchr(w, '[') + 1;
+    if (tcp && (!strcmp(in, "tcpflags]") || !strcmp(in, "13]")))
+        v = d->ip && d->proto == P_TCP ? d->flags : -1;
+    else if (!tcp && (!strcmp(in, "icmptype]") || !strcmp(in, "0]")))
+        v = d->ip && d->proto == P_ICMP ? d->itype : -1;
+    else if (!tcp && (!strcmp(in, "icmpcode]") || !strcmp(in, "1]")))
+        v = d->ip && d->proto == P_ICMP ? d->icode : -1;
+    else {
+        bpf_fail(x, "netsim reads tcp[tcpflags] (tcp[13]), icmp[icmptype] (icmp[0]) and icmp[icmpcode]");
+        return 0;
+    }
+    if (bpf_is(x, "&")) {
+        long m = bpf_bits(x);               /* (read whatever the frame: the tokens go on) */
+        v = v < 0 ? v : v & m;
+    }
+    const char *op = bpf_peek(x);
+    if (strcmp(op, "=") && strcmp(op, "==") && strcmp(op, "!=") && strcmp(op, ">") && strcmp(op, "<") &&
+        strcmp(op, ">=") && strcmp(op, "<=")) {
+        bpf_fail(x, "after tcp[tcpflags] & ...: a comparison, such as != 0");
+        return 0;
+    }
+    x->at++;
+    long r = bpf_bits(x);
+    if (v < 0)
+        return 0;
+    return !strcmp(op, "!=") ? v != r : !strcmp(op, ">") ? v > r : !strcmp(op, "<") ? v < r
+         : !strcmp(op, ">=") ? v >= r : !strcmp(op, "<=") ? v <= r : v == r;
+}
+
+static int bpf_expr(Bpf *x);
+
+static int bpf_primitive(Bpf *x)
+{
+    const Dec *d = x->d;
+    const char *w = bpf_peek(x);
+    if (!*w) {
+        bpf_fail(x, "the filter ends too soon");
+        return 0;
+    }
+    if (bpf_is(x, "(")) {
+        int r = bpf_expr(x);
+        if (!bpf_is(x, ")"))
+            bpf_fail(x, "a ( with no )");
+        return r;
+    }
+    if (!strncmp(w, "tcp[", 4) || !strncmp(w, "icmp[", 5)) {
+        x->at++;
+        char a[48];
+        snprintf(a, sizeof a, "%s", w);
+        return bpf_access(x, a);
+    }
+    x->at++;
+    if (!strcmp(w, "less") || !strcmp(w, "greater")) {
+        long n;
+        if (!bpf_num(bpf_peek(x), &n)) {
+            bpf_fail(x, "less and greater take a length: greater 1000");
+            return 0;
+        }
+        x->at++;
+        return w[0] == 'l' ? d->len <= n : d->len >= n;
+    }
+    if (!strcmp(w, "broadcast"))
+        return is_bcast(d->dmac);
+    if (!strcmp(w, "multicast"))
+        return (d->dmac[0] & 1) != 0;
+    if (!strcmp(w, "vlan")) {
+        long n;
+        if (bpf_num(bpf_peek(x), &n)) {
+            x->at++;
+            return get16(d->b + 12) == 0x8100 && d->vlan == n;
+        }
+        return get16(d->b + 12) == 0x8100;
+    }
+    int proto = 0, dir = BQ_ANY, ether = 0;
+    if (!strcmp(w, "ether")) {
+        ether = 1;
+        if (bpf_is(x, "broadcast"))
+            return is_bcast(d->dmac);
+        if (bpf_is(x, "multicast"))
+            return (d->dmac[0] & 1) != 0;
+        w = bpf_peek(x);
+        x->at++;
+    } else if (!strcmp(w, "tcp") || !strcmp(w, "udp")) {
+        proto = w[0] == 't' ? P_TCP : P_UDP;
+        const char *nx = bpf_peek(x);
+        if (strcmp(nx, "port") && strcmp(nx, "src") && strcmp(nx, "dst") && strcmp(nx, "portrange"))
+            return (d->ip || d->ip6) && d->proto == proto;
+        w = bpf_peek(x);
+        x->at++;
+    } else if (!strcmp(w, "ip")) {
+        if (bpf_is(x, "host"))      /* ip host A: host A */
+            w = "host";
+        else
+            return d->ip;
+    } else if (!strcmp(w, "ip6"))
+        return d->ip6;
+    else if (!strcmp(w, "arp"))
+        return d->arp;
+    else if (!strcmp(w, "icmp"))
+        return d->ip && d->proto == P_ICMP;
+    else if (!strcmp(w, "icmp6"))
+        return d->ip6 && d->proto == 58;
+    else if (!strcmp(w, "stp"))
+        return d->stp != 0;
+    if (!strcmp(w, "src") || !strcmp(w, "dst")) {
+        dir = w[0] == 's' ? BQ_SRC : BQ_DST;
+        if ((bpf_is(x, "or") || bpf_is(x, "and")) && (bpf_is(x, "src") || bpf_is(x, "dst")))
+            dir = BQ_ANY;           /* src or dst: either (src and dst: near enough) */
+        w = bpf_peek(x);
+        x->at++;
+    }
+    if (!strcmp(w, "host"))
+        x->kind = ether ? BK_EHOST : BK_HOST;
+    else if (!strcmp(w, "net") && !ether)
+        x->kind = BK_NET;
+    else if (!strcmp(w, "port") && !ether)
+        x->kind = BK_PORT;
+    else if (!strcmp(w, "portrange") && !ether)
+        x->kind = BK_RANGE;
+    else {
+        uint32_t a;                 /* an address alone: host */
+        if (!ether && proto == 0 && dir == BQ_ANY && ip_parse(w, &a) == 0) {
+            x->kind = BK_HOST;
+            x->dir = BQ_ANY;
+            x->proto = 0;
+            return bpf_value(x, w);
+        }
+        char why[100];
+        snprintf(why, sizeof why, "tcpdump would not take \"%.40s\" here", w);
+        bpf_fail(x, why);
+        return 0;
+    }
+    x->dir = dir;
+    x->proto = proto;
+    const char *v = bpf_peek(x);
+    if (!*v || !strcmp(v, ")") || !strcmp(v, "and") || !strcmp(v, "or")) {
+        bpf_fail(x, "host, net and port need a value: port 53");
+        return 0;
+    }
+    x->at++;
+    char val[48];
+    snprintf(val, sizeof val, "%s", v);
+    return bpf_value(x, val);
+}
+
+static int bpf_factor(Bpf *x)
+{
+    if (bpf_is(x, "not") || bpf_is(x, "!"))
+        return !bpf_factor(x);
+    const char *w = bpf_peek(x);
+    uint32_t a;
+    long n;                         /* "or 10.0.0.6", "or 67": the last qualifiers again */
+    if (x->at > 0 && (!strcmp(x->tok[x->at - 1], "or") || !strcmp(x->tok[x->at - 1], "and") ||
+                      !strcmp(x->tok[x->at - 1], "||") || !strcmp(x->tok[x->at - 1], "&&")) &&
+        (ip_parse(w, &a) == 0 || (bpf_num(w, &n) && (x->kind == BK_PORT))) &&
+        !(x->at + 1 < x->n && !strcmp(x->tok[x->at + 1], "mask"))) {
+        x->at++;
+        char val[48];
+        snprintf(val, sizeof val, "%s", w);
+        return bpf_value(x, val);
+    }
+    return bpf_primitive(x);
+}
+
+static int bpf_expr(Bpf *x)
+{
+    int r = bpf_factor(x);
+    for (;;) {
+        if (bpf_is(x, "and") || bpf_is(x, "&&")) {
+            int k = bpf_factor(x);
+            r = r && k;
+        } else if (bpf_is(x, "or") || bpf_is(x, "||")) {
+            int k = bpf_factor(x);
+            r = r || k;
+        } else
+            return r;
+    }
+}
+
+/* Does `bpf` keep the frame? An empty filter keeps all. */
+static int bpf_run(const char *bpf, const Dec *d, char *why, size_t wn)
+{
+    Bpf x;
+    memset(&x, 0, sizeof x);
+    x.d = d;
+    bpf_tokens(&x, bpf);
+    if (!x.n)
+        return 1;
+    int r = bpf_expr(&x);
+    if (!x.err && x.at < x.n)
+        bpf_fail(&x, "something follows the end of the filter (and or or between two parts)");
+    if (why)
+        snprintf(why, wn, "%s", x.err ? x.why : "");
+    return x.err ? 0 : r;
+}
+
+static int bpf_keeps(const char *bpf, const uint8_t *b, int len)
+{
+    Dec d;
+    decode(&d, b, len);
+    return bpf_run(bpf, &d, NULL, 0);
+}
+
+/* The filter's mistake ("" when tcpdump would take it). */
+static void bpf_check(const char *bpf, char *why, size_t wn)
+{
+    static const uint8_t arp[60] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0, 0x50, 0x79, 0x66, 0x68, 0, 0x08, 0x06,
+                                     0, 1, 8, 0, 6, 4, 0, 1 };
+    static uint8_t ipf[74];         /* a TCP segment and an ARP: every branch runs on one or the other */
+    memset(ipf, 0, sizeof ipf);
+    memcpy(ipf, arp, 12);
+    ipf[12] = 0x08;
+    ipf[14] = 0x45;
+    ipf[17] = 60;
+    ipf[22] = 64;
+    ipf[23] = P_TCP;
+    ipf[46] = 0x50;
+    Dec d;
+    why[0] = '\0';
+    decode(&d, ipf, sizeof ipf);
+    bpf_run(bpf, &d, why, wn);
+    if (!why[0]) {
+        decode(&d, arp, sizeof arp);
+        bpf_run(bpf, &d, why, wn);
+    }
+}
+
 /* --- showing a capture ----------------------------------------------------------------------- */
 
 static const char *cap_port_name(const Capture *c)
@@ -2190,7 +2681,7 @@ void cap_host(const char *args, Buf *o)
     char a[8][256];
     int n = 0;
     const char *p = args;
-    char filter[256] = "";
+    char filter[256] = "", bpf[256] = "";
     while (*p && n < 8) {
         while (*p == ' ')
             p++;
@@ -2199,6 +2690,17 @@ void cap_host(const char *args, Buf *o)
         if (!strncmp(p, "-Y ", 3) || !strncmp(p, "--filter ", 9)) {
             p += p[1] == 'Y' ? 3 : 9;
             snprintf(filter, sizeof filter, "%s", p);
+            break;
+        }
+        if (!strncmp(p, "-f ", 3)) {        /* start's capture filter: tcpdump's, last */
+            p += 3;
+            while (*p == ' ')
+                p++;
+            size_t l = strlen(p);
+            if (l >= 2 && (p[0] == '"' || p[0] == '\'') && p[l - 1] == p[0])
+                snprintf(bpf, sizeof bpf, "%.*s", (int)l - 2, p + 1);
+            else
+                snprintf(bpf, sizeof bpf, "%s", p);
             break;
         }
         size_t l = strcspn(p, " ");
@@ -2212,7 +2714,13 @@ void cap_host(const char *args, Buf *o)
     const char *verb = n ? a[0] : "";
     if (!strcmp(verb, "start")) {
         if (n < 3) {
-            buf_adds(o, "ERR capture start DEVICE INTERFACE [in|out|both]\n");
+            buf_adds(o, "ERR capture start DEVICE INTERFACE [in|out|both] [-f \"tcpdump's filter\"]\n");
+            return;
+        }
+        char why[160];
+        bpf_check(bpf, why, sizeof why);
+        if (why[0]) {
+            buf_printf(o, "ERR -f \"%s\": %s\n", bpf, why);
             return;
         }
         Device *d = dev_find(a[1]);
@@ -2245,8 +2753,10 @@ void cap_host(const char *args, Buf *o)
         }
         snprintf(c->name, sizeof c->name, "%s %s", d->name, d->ifs[i].shortname);
         c->dirs = dirs;
+        snprintf(c->bpf, sizeof c->bpf, "%s", bpf);
         start(c);
-        buf_printf(o, "OK capturing on %s %s (%s)\n", d->name, d->ifs[i].name, dirs == 3 ? "both ways" : dirs == 1 ? "in" : "out");
+        buf_printf(o, "OK capturing on %s %s (%s)%s%s\n", d->name, d->ifs[i].name,
+                   dirs == 3 ? "both ways" : dirs == 1 ? "in" : "out", bpf[0] ? ", keeping only: " : "", bpf);
         return;
     }
     if (!strcmp(verb, "wait")) {        /* let time pass on the captures' clock */
@@ -2274,8 +2784,9 @@ void cap_host(const char *args, Buf *o)
                 continue;
             settle(c);
             any = 1;
-            buf_printf(o, "%-20s %-22s %s, %d frames%s\n", c->ios ? c->name : c->name, cap_port_name(c),
-                       c->running ? "running" : "stopped", c->n, c->ios ? " (monitor capture on the device)" : "");
+            buf_printf(o, "%-20s %-22s %s, %d frames%s%s%s\n", c->ios ? c->name : c->name, cap_port_name(c),
+                       c->running ? "running" : "stopped", c->n, c->ios ? " (monitor capture on the device)" : "",
+                       c->bpf[0] ? ", filter: " : "", c->bpf);
         }
         if (!any)
             buf_adds(o, "no captures\n");
@@ -2360,7 +2871,7 @@ void cap_host(const char *args, Buf *o)
         render(c, view, filter, count, o);
         return;
     }
-    buf_adds(o, "ERR capture start DEV IF [in|out|both] | wait SECONDS | stop [DEV IF] | show [DEV IF] [-V] [-x] [-c N] [-Y FILTER] | "
+    buf_adds(o, "ERR capture start DEV IF [in|out|both] [-f FILTER] | wait SECONDS | stop [DEV IF] | show [DEV IF] [-V] [-x] [-c N] [-Y FILTER] | "
                 "save FILE.pcap [DEV IF] | list | clear [DEV IF]\n");
 }
 

@@ -1143,8 +1143,10 @@ int net_connect(Device *src, uint32_t dst, int proto, int port, PingResult *r)
         buf_free(&path);
         tcp_seg(TH_SYN, isn_c, 0, NULL, 0);
         int st = forward(src, -1, &p, 255, &miss, &who, &who_ip, 0);
-        if (miss)
+        if (miss) {                     /* the next try waits: 1 s, then 2, 4... (a capture sees it) */
+            cap_tick((double)(1 << (attempt < 4 ? attempt : 4)));
             continue;
+        }
         if (st == FW_DELIVERED) {
             uint32_t reached = p.dst;   /* after any NAT on the way */
             tcp_seg(TH_SYN | TH_ACK, isn_s, isn_c + 1, NULL, 0);

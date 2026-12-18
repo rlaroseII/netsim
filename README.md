@@ -180,6 +180,7 @@ its first IPv4 address, AAAA from its first global IPv6 one, PTR back).
 
 ```
 netsim capture start PC1 eth0          # or R1 Gi0/0, SW1 Gi0/1: any port (in|out|both)
+netsim capture start PC1 eth0 -f "port 53 or arp"   # keep only what tcpdump's filter takes
 netsim exec PC1 "ping 10.2.2.100"
 netsim capture show                    # a line a frame, as tshark prints them
 netsim capture show -V -c 2            # every field (tshark -V)
@@ -209,7 +210,23 @@ LLDP every 30, CDP every 60, and router advertisements every 200 (RA guard
 stops them). The first of each comes within 2 seconds of the start; `wait`
 moves the clock on without waiting.
 
-Filters: `arp`, `icmp`, `udp`, `tcp`, `dns`, `dhcp`, `http`, `telnet`,
+A capture filter (`-f`, last on the line) is tcpdump's: what does not match
+is never kept, the timers' frames included. netsim takes the part of
+pcap-filter people type: `[src|dst] host A`, `[src|dst] net A/P` (or `A
+mask M`), `[tcp|udp] [src|dst] port N` (or a name: `domain`, `http`),
+`portrange A-B`, `ether [src|dst] host MAC`, `broadcast`, `multicast`, the
+protocols (`ip ip6 arp tcp udp icmp icmp6 stp`), `vlan [N]`, `less N`,
+`greater N`, `tcp[tcpflags]` and `icmp[icmptype]` with `&` and a comparison
+(`tcp[tcpflags] & (tcp-syn|tcp-ack) == tcp-syn`), with `not`, `and`, `or`
+(equal precedence, left to right, as tcpdump has them) and parentheses;
+`host A or B` repeats the qualifier. Names are not looked up. A filter
+tcpdump would refuse is refused, with why.
+
+A TCP connection whose first SYN dies (a router on the way has to ARP)
+tries again after a second, then two, as TCP does; a capture shows the
+retries at those times.
+
+Display filters (`-Y`, for `show`): `arp`, `icmp`, `udp`, `tcp`, `dns`, `dhcp`, `http`, `telnet`,
 `ssh`, `tls`, `syslog`, `vlan`, `stp`, `cdp`, `lldp`, `ospf`, `hsrp`,
 `vrrp`, `ipv6`, `icmpv6`, `ip.addr==`,
 `ip.src==`, `ip.dst==`, `tcp.port==`, `udp.port==`, `vlan.id==`, `ip.ttl==`,
