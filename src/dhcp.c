@@ -121,6 +121,104 @@ static void dora_relay(Device *r, uint32_t to, int type, uint32_t xid, const uin
     net_udp_exchange(r, to, 67, 67, q, ql, a, al);
 }
 
+/* A server that answers d's Discover through the router (or relay) r on its
+ * port j: its pool, the address it offers (bound to d's MAC) and the path's
+ * switches. 0, or -1 if none does (no pool, no helper that reaches one, an
+ * access list, DHCP snooping on the way). */
+typedef struct {
+    Device *r, *srv;
+    int j, srv_if;
+    DhcpPool *p;
+    uint32_t a, giaddr, sip;
+    int nh, sw[16], cp[16], sp[16], vl[16];
+} Offer;
+
+static int offer_from(Device *d, int i, int rdev, int j, Offer *o)
+{
+    memset(o, 0, sizeof *o);
+    Device *r = &LAB.devs[rdev];
+    if (r->type != DEV_ROUTER || !r->ifs[j].ip_set || !if_up(r, j))
+        return -1;
+    /* the broadcast comes in: an inbound list can stop it */
+    Packet disc = { 0, 0xffffffffu, P_UDP, 68, 67, 0, 0 };
+    if (!acl_check(r, j, 0, &disc))
+        return -1;
+    uint32_t giaddr = r->ifs[j].ip;
+    Device *srv = NULL;
+    int srv_if = j;
+    if (!r->dhcp_service_off && pool_for(r, giaddr)) {
+        srv = r;
+    } else {
+        for (int h = 0; h < 4 && r->ifs[j].helper[h][0] && !srv; h++) {
+            uint32_t hip;
+            if (ip_parse(r->ifs[j].helper[h], &hip) < 0)
+                continue;
+            Device *s = NULL;
+            for (int x = 0; x < LAB.ndev && !s; x++)
+                for (int y = 0; y < LAB.devs[x].nif; y++)
+                    if (LAB.devs[x].ifs[y].ip_set && LAB.devs[x].ifs[y].ip == hip && if_up(&LAB.devs[x], y)) {
+                        s = &LAB.devs[x];
+                        srv_if = y;
+                    }
+            if (!s || s->type != DEV_ROUTER || s->dhcp_service_off || !pool_for(s, giaddr))
+                continue;
+            /* relayed by unicast from the relay to the server, and back to the relay */
+            PingResult pr;
+            cap_hold++;     /* can the relay reach it: the relayed messages come below */
+            int st = net_connect(r, hip, P_UDP, 67, &pr);
+            cap_hold--;
+            if (st != 0)
+                continue;
+            srv = s;
+        }
+    }
+    if (!srv)
+        return -1;
+    /* DHCP snooping on the way: option 82 the router refuses, offers from untrusted ports */
+    o->nh = l2_hops(d, i, rdev, j, o->sw, o->cp, o->sp, o->vl, 16);
+    int blocked = 0;
+    for (int h = 0; h < o->nh && !blocked; h++) {
+        Device *x = &LAB.devs[o->sw[h]];
+        if (!snoop_on(x, o->vl[h]))
+            continue;
+        if (!x->snoop_opt82_off)
+            blocked = 1;    /* a relay or server sees option 82 with giaddr 0: dropped */
+    }
+    for (int h = o->nh - 1; h >= 0 && !blocked; h--) {
+        Device *x = &LAB.devs[o->sw[h]];
+        if (!snoop_on(x, o->vl[h]) || o->sp[h] < 0 || x->ifs[o->sp[h]].snoop_trust)
+            continue;
+        const uint8_t *m = r->ifs[j].kind == IF_SUB ? r->ifs[r->ifs[j].parent].mac : r->ifs[j].mac;
+        dev_log_later(x, 200, "%%DHCP_SNOOPING-5-DHCP_SNOOPING_UNTRUSTED_PORT: DHCP_SNOOPING drop message on "
+                      "untrusted port, message type: DHCPOFFER, MAC sa: %02x%02x.%02x%02x.%02x%02x",
+                      m[0], m[1], m[2], m[3], m[4], m[5]);
+        blocked = 1;
+    }
+    if (blocked)
+        return -1;
+    DhcpPool *p = pool_for(srv, giaddr);
+    uint32_t a = allocate(srv, p, d->ifs[i].mac, srv_if);
+    if (!a)
+        return -1;
+    o->r = r;
+    o->srv = srv;
+    o->j = j;
+    o->srv_if = srv_if;
+    o->p = p;
+    o->a = a;
+    o->giaddr = giaddr;
+    o->sip = srv == r ? giaddr : srv->ifs[srv_if].ip;
+    return 0;
+}
+
+/* the Offer as a capture sees it: relayed (the server's leg) and on d's wire */
+static void offer_frames(Device *d, int i, uint32_t xid, const Offer *o)
+{
+    if (o->srv != o->r)
+        dora_relay(o->r, o->sip, 1, xid, if_mac(d, i), o->a, o->giaddr, o->sip, o->p);
+    dora_l2(d, i, o->r, o->j, 2, xid, o->a, o->giaddr, o->sip, o->p);
+}
+
 int dhcp_request(Device *d, int i, uint32_t *ip, uint32_t *mask, uint32_t *gw, uint32_t *dns, uint32_t *server)
 {
     if (!if_up(d, i))
@@ -133,108 +231,49 @@ int dhcp_request(Device *d, int i, uint32_t *ip, uint32_t *mask, uint32_t *gw, u
         dora_l2(d, i, NULL, 0, 1, xid, 0, 0, 0, NULL);
     int pd[64], pi[64];
     int n = segment_peers(d, i, pd, pi, 64);
-    for (int k = 0; k < n; k++) {
-        Device *r = &LAB.devs[pd[k]];
-        int j = pi[k];
-        if (r->type != DEV_ROUTER || !r->ifs[j].ip_set || !if_up(r, j))
+    Offer w;
+    int k = 0;
+    for (; k < n; k++)
+        if (offer_from(d, i, pd[k], pi[k], &w) == 0)
+            break;
+    if (k == n)
+        return -1;
+    for (int h = 0; h < w.nh; h++) {    /* snooping's bindings: the address the client takes */
+        Device *x = &LAB.devs[w.sw[h]];
+        if (!snoop_on(x, w.vl[h]))
             continue;
-        /* the broadcast comes in: an inbound list can stop it */
-        Packet disc = { 0, 0xffffffffu, P_UDP, 68, 67, 0, 0 };
-        if (!acl_check(r, j, 0, &disc))
-            continue;
-        uint32_t giaddr = r->ifs[j].ip;
-        Device *srv = NULL;
-        int srv_if = j;
-        if (!r->dhcp_service_off && pool_for(r, giaddr)) {
-            srv = r;
-        } else {
-            for (int h = 0; h < 4 && r->ifs[j].helper[h][0] && !srv; h++) {
-                uint32_t hip;
-                if (ip_parse(r->ifs[j].helper[h], &hip) < 0)
-                    continue;
-                Device *s = NULL;
-                for (int x = 0; x < LAB.ndev && !s; x++)
-                    for (int y = 0; y < LAB.devs[x].nif; y++)
-                        if (LAB.devs[x].ifs[y].ip_set && LAB.devs[x].ifs[y].ip == hip && if_up(&LAB.devs[x], y)) {
-                            s = &LAB.devs[x];
-                            srv_if = y;
-                        }
-                if (!s || s->type != DEV_ROUTER || s->dhcp_service_off || !pool_for(s, giaddr))
-                    continue;
-                /* relayed by unicast from the relay to the server, and back to the relay */
-                PingResult pr;
-                cap_hold++;     /* can the relay reach it: the relayed messages come below */
-                int st = net_connect(r, hip, P_UDP, 67, &pr);
-                cap_hold--;
-                if (st != 0)
-                    continue;
-                srv = s;
-            }
+        int at = -1;
+        for (int q = 0; q < x->nsbind; q++)
+            if (!memcmp(x->sbind[q].mac, d->ifs[i].mac, 6) && x->sbind[q].vlan == w.vl[h])
+                at = q;
+        if (at < 0 && x->nsbind < 32)
+            at = x->nsbind++;
+        if (at >= 0) {
+            memcpy(x->sbind[at].mac, d->ifs[i].mac, 6);
+            x->sbind[at].ip = w.a;
+            x->sbind[at].vlan = w.vl[h];
+            x->sbind[at].ifidx = w.cp[h];
+            x->sbind[at].when = time(NULL);
         }
-        if (!srv)
-            continue;
-        /* DHCP snooping on the way: option 82 the router refuses, offers from untrusted ports */
-        int sw[16], cp[16], sp[16], vl[16];
-        int nh = l2_hops(d, i, pd[k], j, sw, cp, sp, vl, 16), blocked = 0;
-        for (int h = 0; h < nh && !blocked; h++) {
-            Device *x = &LAB.devs[sw[h]];
-            if (!snoop_on(x, vl[h]))
-                continue;
-            if (!x->snoop_opt82_off)
-                blocked = 1;    /* a relay or server sees option 82 with giaddr 0: dropped */
-        }
-        for (int h = nh - 1; h >= 0 && !blocked; h--) {
-            Device *x = &LAB.devs[sw[h]];
-            if (!snoop_on(x, vl[h]) || sp[h] < 0 || x->ifs[sp[h]].snoop_trust)
-                continue;
-            const uint8_t *m = r->ifs[j].kind == IF_SUB ? r->ifs[r->ifs[j].parent].mac : r->ifs[j].mac;
-            dev_log_later(x, 200, "%%DHCP_SNOOPING-5-DHCP_SNOOPING_UNTRUSTED_PORT: DHCP_SNOOPING drop message on "
-                          "untrusted port, message type: DHCPOFFER, MAC sa: %02x%02x.%02x%02x.%02x%02x",
-                          m[0], m[1], m[2], m[3], m[4], m[5]);
-            blocked = 1;
-        }
-        if (blocked)
-            continue;
-        DhcpPool *p = pool_for(srv, giaddr);
-        uint32_t a = allocate(srv, p, d->ifs[i].mac, srv_if);
-        if (!a)
-            continue;
-        for (int h = 0; h < nh; h++) {
-            Device *x = &LAB.devs[sw[h]];
-            if (!snoop_on(x, vl[h]))
-                continue;
-            int at = -1;
-            for (int q = 0; q < x->nsbind; q++)
-                if (!memcmp(x->sbind[q].mac, d->ifs[i].mac, 6) && x->sbind[q].vlan == vl[h])
-                    at = q;
-            if (at < 0 && x->nsbind < 32)
-                at = x->nsbind++;
-            if (at >= 0) {
-                memcpy(x->sbind[at].mac, d->ifs[i].mac, 6);
-                x->sbind[at].ip = a;
-                x->sbind[at].vlan = vl[h];
-                x->sbind[at].ifidx = cp[h];
-                x->sbind[at].when = time(NULL);
-            }
-        }
-        *ip = a;
-        *mask = p->mask;
-        *gw = p->ngw ? p->gw[0] : 0;
-        *dns = p->ndns ? p->dns[0] : 0;
-        *server = srv == r ? giaddr : srv->ifs[srv_if].ip;
-        if (capturing) {
-            uint32_t sip = *server;
-            if (srv != r)
-                dora_relay(r, sip, 1, xid, if_mac(d, i), a, giaddr, sip, p);
-            dora_l2(d, i, r, j, 2, xid, a, giaddr, sip, p);
-            dora_l2(d, i, NULL, 0, 3, xid, a, 0, sip, NULL);
-            if (srv != r)
-                dora_relay(r, sip, 3, xid, if_mac(d, i), a, giaddr, sip, p);
-            dora_l2(d, i, r, j, 5, xid, a, giaddr, sip, p);
-        }
-        return 0;
     }
-    return -1;
+    *ip = w.a;
+    *mask = w.p->mask;
+    *gw = w.p->ngw ? w.p->gw[0] : 0;
+    *dns = w.p->ndns ? w.p->dns[0] : 0;
+    *server = w.sip;
+    if (capturing) {
+        offer_frames(d, i, xid, &w);
+        for (int k2 = k + 1; k2 < n; k2++) {    /* every other server offers too: the client takes the first */
+            Offer o;
+            if (offer_from(d, i, pd[k2], pi[k2], &o) == 0)
+                offer_frames(d, i, xid, &o);
+        }
+        dora_l2(d, i, NULL, 0, 3, xid, w.a, 0, w.sip, NULL);
+        if (w.srv != w.r)
+            dora_relay(w.r, w.sip, 3, xid, if_mac(d, i), w.a, w.giaddr, w.sip, w.p);
+        dora_l2(d, i, w.r, w.j, 5, xid, w.a, w.giaddr, w.sip, w.p);
+    }
+    return 0;
 }
 
 void dhcp_lab_start(void)

@@ -465,6 +465,14 @@ static void unix_ping(Session *s, char **t, int n)
             else
                 outf(s, "From %s icmp_seq=%d %s\n", f, seq, what);
             errs++;
+        } else if (r.ttl_exceeded) {
+            char f[16];
+            ip_str(r.from, f);
+            if (mac)
+                outf(s, "92 bytes from %s: Time to live exceeded\n", f);
+            else
+                outf(s, "From %s icmp_seq=%d Time to live exceeded\n", f, seq);
+            errs++;
         } else {
             if (mac)
                 outf(s, "Request timeout for icmp_seq %d\n", seq);

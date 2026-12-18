@@ -107,6 +107,7 @@ int c_name_server(Session *s, char **v, int n, int neg);
 int c_ip_host(Session *s, char **v, int n, int neg);
 int c_lldp(Session *s, char **v, int n, int neg);
 int c_cdp_enable(Session *s, char **v, int n, int neg);
+int c_ip_unreachables(Session *s, char **v, int n, int neg);
 int c_pw_min(Session *s, char **v, int n, int neg);
 int c_block_for(Session *s, char **v, int n, int neg);
 int c_snoop(Session *s, char **v, int n, int neg);

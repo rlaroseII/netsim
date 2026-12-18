@@ -169,6 +169,7 @@ typedef struct {
     } vrrp[2];
     /* CDP and LLDP per interface; DHCP snooping and DAI trust */
     int cdp_off;            /* no cdp enable */
+    int unreach_off;        /* no ip unreachables: no ICMP unreachable is sent from it */
     int snoop_trust, dai_trust;
     int snoop_rate;         /* ip dhcp snooping limit rate N (0: none) */
     time_t duplex_since;    /* when a duplex mismatch began (0: none) */
@@ -574,6 +575,7 @@ typedef struct {
     int src_arp_fail;       /* the sender itself found no one (Windows: unreachable from itself) */
     uint32_t from;          /* who said unreachable */
     int admin;              /* ...because an access list said no */
+    int ttl_exceeded;       /* a router said its TTL ran out (from: who) */
 } PingResult;
 /* a packet as the filters see it */
 enum { P_ICMP = 1, P_TCP = 6, P_UDP = 17 };

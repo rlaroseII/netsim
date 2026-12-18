@@ -475,6 +475,8 @@ static int ping_common(Session *s, const char *dst, uint32_t src, int repeat)
             ok += !r.arp_miss;
         } else if (r.unreachable) {
             buf_adds(&marks, u++ % 2 ? "." : "U");
+        } else if (r.ttl_exceeded) {
+            buf_adds(&marks, "&");          /* packet lifetime exceeded */
         } else
             buf_adds(&marks, ".");
         if ((i + 1) % 70 == 0)
@@ -2030,6 +2032,7 @@ const Cmd CMDS[] = {
     { IFS, SWI, "ip dhcp snooping limit rate <1-2048>", "Interface Internet Protocol config commands|Dynamic Host Configuration Protocol|DHCP Snooping configuration|DHCP Snooping limit|DHCP Snooping limit rate|DHCP snooping rate limit", c_snoop_if, F_NO },
     { IFS, SWI, "ip arp inspection trust", "Interface Internet Protocol config commands|Arp|Arp Inspection configuration|Configure Trust state", c_snoop_if, F_NO },
     { IFS, 0, "cdp enable", "CDP interface subcommands|Enable CDP on interface", c_cdp_enable, F_NO },
+    { IFS, 0, "ip unreachables", "Interface Internet Protocol config commands|Enable sending ICMP Unreachable messages", c_ip_unreachables, F_NO },
     { IFS, RTR, "standby <0-4095> ip A.B.C.D", "HSRP interface configuration commands|group number|Enable HSRP IPv4 and set the virtual IP address|Virtual IP address", c_standby, F_NO },
     { IFS, RTR, "standby ip A.B.C.D", "HSRP interface configuration commands|Enable HSRP IPv4 and set the virtual IP address|Virtual IP address", c_standby, F_NO },
     { IFS, RTR, "standby <0-4095> priority <0-255>", "HSRP interface configuration commands|group number|Priority level|Priority value", c_standby, F_NO },
@@ -2208,7 +2211,6 @@ static const char *NOSIM[] = {
     "I|R|ip admission|Apply Network Admission Control",
     "I||ip proxy-arp|Enable proxy ARP",
     "I||ip redirects|Enable sending ICMP Redirect messages",
-    "I||ip unreachables|Enable sending ICMP Unreachable messages",
     "I|S|switchport block|Disable forwarding of unknown uni/multi cast addresses",
     "I|S|switchport host|Set port host",
     "I|S|switchport priority|Set appliance 802.1p priority",

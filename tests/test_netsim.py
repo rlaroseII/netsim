@@ -2276,6 +2276,79 @@ class Clients(unittest.TestCase):
 
 
 
+ROGUE_LAB = """lab rogue
+device R1 router at 4 0
+device ROGUE router at 30 0
+device SW1 switch at 16 8
+device PC1 pc at 4 16 dhcp
+link R1 Gi0/1 SW1 Gi0/1
+link ROGUE Gi0/1 SW1 Fa0/5
+link SW1 Fa0/1 PC1 eth0
+config R1
+hostname R1
+ip dhcp pool LAN
+ network 192.168.1.0 255.255.255.0
+ default-router 192.168.1.1
+interface GigabitEthernet0/1
+ ip address 192.168.1.1 255.255.255.0
+ no shutdown
+end
+config ROGUE
+hostname ROGUE
+ip dhcp pool EVIL
+ network 172.16.66.0 255.255.255.0
+ default-router 172.16.66.1
+interface GigabitEthernet0/1
+ ip address 172.16.66.1 255.255.255.0
+ no shutdown
+end
+"""
+
+LOOP_LAB = """lab loop
+device R1 router at 14 0
+device R2 router at 40 0
+device ISP router at 66 0
+device SW1 switch at 13 8
+device WIN1 pc at 2 16 ip 192.168.1.10/24 gw 192.168.1.1
+device LIN1 pc at 24 16 os linux ip 192.168.1.20/24 gw 192.168.1.1
+link R1 Gi0/0 R2 Gi0/0
+link R2 Gi0/2 ISP Gi0/0
+link R1 Gi0/1 SW1 Gi0/1
+link SW1 Fa0/1 WIN1 eth0
+link SW1 Fa0/2 LIN1 eth0
+config R1
+hostname R1
+interface GigabitEthernet0/0
+ ip address 10.0.12.1 255.255.255.252
+ no shutdown
+interface GigabitEthernet0/1
+ ip address 192.168.1.1 255.255.255.0
+ no shutdown
+ip route 0.0.0.0 0.0.0.0 10.0.12.2
+end
+config R2
+hostname R2
+interface GigabitEthernet0/0
+ ip address 10.0.12.2 255.255.255.252
+ no shutdown
+interface GigabitEthernet0/2
+ ip address 203.0.113.2 255.255.255.252
+ no shutdown
+ip route 192.168.1.0 255.255.255.0 10.0.12.1
+ip route 0.0.0.0 0.0.0.0 10.0.12.1
+end
+config ISP
+hostname ISP
+interface GigabitEthernet0/0
+ ip address 203.0.113.1 255.255.255.252
+ no shutdown
+interface Loopback0
+ ip address 8.8.8.8 255.255.255.255
+ip route 192.168.1.0 255.255.255.0 203.0.113.2
+end
+"""
+
+
 class Captures(unittest.TestCase):
     """Packet captures: what crosses a port, as Wireshark shows it."""
 
@@ -2333,6 +2406,59 @@ class Captures(unittest.TestCase):
                          ('(udp', 'a ( with no )'), ('host web01', 'does not look names up'),
                          ('tcp[tcpflags] & tcp-syn', 'a comparison'), ('port 53 53', 'follows the end')):
             self.assertIn(why, ns('capture', 'start', 'LIN1', 'eth0', '-f', bad), bad)
+
+    def test_no_ip_unreachables(self):
+        """an ACL's deny: ICMP code 13 back, or with no ip unreachables, silence and TCP's retries"""
+        ex('R2', 'conf t', 'ip access-list extended NO443', 'deny tcp any host 10.2.2.100 eq 443',
+           'permit ip any any', 'int g0/0', 'ip access-group NO443 in', 'end')
+        ns('capture', 'start', 'LIN1', 'eth0', '-f', 'tcp port 443 or icmp')
+        ex('LIN1', 'curl https://10.2.2.100/')
+        out = ns('capture', 'show')
+        self.assertIn('Destination unreachable (Communication administratively filtered)', out)
+        self.assertLessEqual(out.count('[SYN]'), 3)             # (a first one lost while R1 ARPs)
+        ex('R2', 'conf t', 'int g0/0', 'no ip unreachables', 'end')
+        self.assertIn(' no ip unreachables', ex('R2', 'show running-config interface g0/0'))
+        self.assertIn('ICMP unreachables are never sent', ex('R2', 'show ip interface g0/0'))
+        ns('capture', 'start', 'LIN1', 'eth0', '-f', 'tcp port 443 or icmp')
+        self.assertIn('Timed out', ex('LIN1', 'curl https://10.2.2.100/'))
+        out = ns('capture', 'show')
+        self.assertNotIn('ICMP', out)
+        self.assertGreaterEqual(out.count('[SYN]'), 5)
+        ex('R2', 'conf t', 'int g0/0', 'ip unreachables', 'end')
+        self.assertNotIn('unreachables', ex('R2', 'show running-config interface g0/0'))
+
+    def test_two_dhcp_servers_both_offer(self):
+        """a rogue server on the segment: two Offers for one Discover; the client takes the first"""
+        lab(ROGUE_LAB)
+        ns('capture', 'start', 'PC1', 'eth0', '-f', 'port 67 or port 68')
+        self.assertIn('172.16.66.', ex('PC1', 'ipconfig /renew'))
+        out = ns('capture', 'show')
+        self.assertEqual(out.count('DHCP Offer'), 2)
+        self.assertIn('172.16.66.1 → 172.16.66.', out)
+        self.assertIn('192.168.1.1 → 192.168.1.', out)
+        ex('SW1', 'conf t', 'ip dhcp snooping', 'ip dhcp snooping vlan 1', 'no ip dhcp snooping information option',
+           'int g0/1', 'ip dhcp snooping trust', 'end')
+        ns('capture', 'start', 'PC1', 'eth0', '-f', 'port 67 or port 68')
+        self.assertIn('192.168.1.', ex('PC1', 'ipconfig /renew'))
+        out = ns('capture', 'show')
+        self.assertEqual(out.count('DHCP Offer'), 1)
+        self.assertNotIn('172.16.66.', out)
+
+    def test_routing_loop_ttl(self):
+        """two routers pointing at each other: the TTL runs out, time exceeded comes back"""
+        lab(LOOP_LAB)
+        out = ex('LIN1', 'ping -c 3 8.8.8.8')
+        self.assertRegex(out, r'From 10\.0\.12\.[12] icmp_seq=\d Time to live exceeded')
+        self.assertIn('TTL expired in transit.', ex('WIN1', 'ping 8.8.8.8'))
+        self.assertIn('&&&&&', ex('R1', 'ping 8.8.8.8'))
+        ns('capture', 'start', 'R1', 'Gi0/0', '-f', 'icmp')
+        ex('LIN1', 'ping -c 2 8.8.8.8')
+        out = ns('capture', 'show')
+        self.assertIn('ttl=63', out)
+        self.assertIn('ttl=2', out)
+        self.assertIn('Time-to-live exceeded', out)
+        ex('R2', 'conf t', 'no ip route 0.0.0.0 0.0.0.0 10.0.12.1', 'ip route 0.0.0.0 0.0.0.0 203.0.113.1', 'end')
+        self.assertIn('bytes from 8.8.8.8', ex('LIN1', 'ping -c 2 8.8.8.8'))
 
     def test_syn_retries_wait(self):
         """a connection whose first SYNs die while routers ARP: retried after 1 s, then 2"""

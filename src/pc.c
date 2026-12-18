@@ -224,6 +224,11 @@ static void ping(Session *s, const char *target, int count)
             /* an access list's "administratively prohibited": Windows says net unreachable */
             outf(s, "Reply from %s: Destination %s unreachable.\n", f, r.admin ? "net" : "host");
             recv++;
+        } else if (r.ttl_exceeded) {
+            char f[16];
+            ip_str(r.from, f);
+            outf(s, "Reply from %s: TTL expired in transit.\n", f);
+            recv++;
         } else if (r.src_arp_fail) {
             outf(s, "Reply from %s: Destination host unreachable.\n", own);
             recv++;

@@ -1338,6 +1338,23 @@ int c_cdp_enable(Session *s, char **v, int n, int neg)
     return 0;
 }
 
+int c_ip_unreachables(Session *s, char **v, int n, int neg)
+{
+    (void)v, (void)n;
+    int l[MAX_IF], nl;
+    if (s->mode == M_RANGE) {
+        memcpy(l, s->range_if, (size_t)s->nrange * sizeof *l);
+        nl = s->nrange;
+    } else {
+        l[0] = s->cur_if;
+        nl = 1;
+    }
+    for (int k = 0; k < nl; k++)
+        s->dev->ifs[l[k]].unreach_off = neg;
+    changed(s);
+    return 0;
+}
+
 int sh_lldp(Session *s, char **v, int n, int neg)
 {
     (void)neg;

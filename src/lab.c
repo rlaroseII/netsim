@@ -152,6 +152,7 @@ void dev_reset_config(Device *d)
         memset(f->hsrp, 0, sizeof f->hsrp);
         f->hsrp_ver = 0;
         f->cdp_off = f->snoop_trust = f->dai_trust = f->snoop_rate = 0;
+        f->unreach_off = 0;
         f->duplex_since = 0;
         if (f->kind == IF_PO)
             f->exists = 0;

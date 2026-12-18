@@ -963,13 +963,13 @@ static int forward(Device *d, int in_if, Packet *p, int ttl, int *arp_miss, Devi
     if (in_if >= 0) {
         if (d->type != DEV_ROUTER)
             return FW_DROPPED;
-        if (--ttl <= 0) {
+        if (--ttl + g_ttl_off <= 0) {       /* the TTL on the wire runs out: a loop, or too far */
             *who = d;
             *who_ip = d->ifs[in_if].ip;
             return FW_TTL;
         }
     }
-    if (hops > 30)
+    if (hops > 256)                         /* (the TTL ends a loop first) */
         return FW_DROPPED;
     int ifidx, code;
     uint32_t nh;
@@ -1047,8 +1047,17 @@ static int answer(Device *who, const Packet *at, Device *src, uint32_t src_ip, i
 }
 
 /* an error (unreachable, time exceeded) from `who` back to the sender: ICMP type and code */
+static int g_silent;                        /* error_back sent nothing: no ip unreachables */
+
 static int error_back(Device *who, uint32_t who_ip, const Packet *orig, Device *src, int type, int code)
 {
+    g_silent = 0;
+    if (type == 3 && who)                   /* no ip unreachables on the port it came in by: silence */
+        for (int i = 0; i < who->nif; i++)
+            if (who->ifs[i].unreach_off && who->ifs[i].ip == who_ip && who_ip) {
+                g_silent = 1;
+                return 0;
+            }
     Packet back = { who_ip, orig->src, P_ICMP, orig->sport, orig->sport, type, 0 };
     capx.inner = *orig;
     capx.inner_ttl = type == 11 ? 1 : g_wire_in;
@@ -1099,6 +1108,9 @@ void net_ping(Device *src, uint32_t dst, uint32_t src_ip, PingResult *r)
         r->admin = g_admin;
         r->hop_ip[0] = who_ip;
         r->from = who_ip;
+    } else if (st == FW_TTL) {              /* a loop, or too far: time exceeded comes back */
+        r->ttl_exceeded = error_back(who, who_ip, &orig, src, 11, 0);
+        r->from = who_ip;
     }
     cap_tick(src->type == DEV_PC ? 1.0 : 0.002);    /* a PC pings once a second; IOS sends them back to back */
     buf_free(&path);
@@ -1133,7 +1145,10 @@ int net_connect(Device *src, uint32_t dst, int proto, int port, PingResult *r)
     int rc = 3;
     /* a connection tries a few times, as TCP does: ARP has time to finish
      * (each cold hop drops one try, there and back) */
-    for (int attempt = 0; attempt < 8; attempt++) {
+    int tries = proto == P_UDP ? 4 : 7;  /* (a resolver gives up sooner than TCP's SYNs) */
+    for (int attempt = 0; attempt < tries; attempt++) {
+        if (attempt && !cap_hold)       /* each try waits longer: 1 s, 2, 4... (a capture sees it) */
+            cap_tick((double)(1 << (attempt - 1 < 4 ? attempt - 1 : 4)));
         Packet p = { src_ip, dst, proto, eph, port, 0, 0 };
         Packet orig = p;
         Device *who;
@@ -1143,10 +1158,8 @@ int net_connect(Device *src, uint32_t dst, int proto, int port, PingResult *r)
         buf_free(&path);
         tcp_seg(TH_SYN, isn_c, 0, NULL, 0);
         int st = forward(src, -1, &p, 255, &miss, &who, &who_ip, 0);
-        if (miss) {                     /* the next try waits: 1 s, then 2, 4... (a capture sees it) */
-            cap_tick((double)(1 << (attempt < 4 ? attempt : 4)));
+        if (miss)
             continue;
-        }
         if (st == FW_DELIVERED) {
             uint32_t reached = p.dst;   /* after any NAT on the way */
             tcp_seg(TH_SYN | TH_ACK, isn_s, isn_c + 1, NULL, 0);
@@ -1182,6 +1195,10 @@ int net_connect(Device *src, uint32_t dst, int proto, int port, PingResult *r)
         }
         if (st == FW_UNREACH) {
             r->unreachable = error_back(who, who_ip, &orig, src, 3, g_admin ? 13 : 1);
+            if (g_silent) {                 /* dropped without a word: TCP tries again */
+                buf_free(&path);
+                continue;
+            }
             r->admin = g_admin;
             r->from = who_ip;
             buf_free(&path);

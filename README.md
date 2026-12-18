@@ -222,9 +222,17 @@ protocols (`ip ip6 arp tcp udp icmp icmp6 stp`), `vlan [N]`, `less N`,
 `host A or B` repeats the qualifier. Names are not looked up. A filter
 tcpdump would refuse is refused, with why.
 
-A TCP connection whose first SYN dies (a router on the way has to ARP)
-tries again after a second, then two, as TCP does; a capture shows the
-retries at those times.
+A connection whose first SYN dies (a router on the way has to ARP, or
+something drops it without a word) tries again after a second, then two,
+four..., as TCP does, and a resolver's query a few times; a capture shows
+the retries at those times. A router that cannot deliver says so with ICMP
+unreachable (code 13 when an access list said no) unless its incoming
+interface has `no ip unreachables`: then there is only silence and the
+retries. A packet in a routing loop goes round until its TTL runs out, and
+time exceeded comes back (Windows: `TTL expired in transit.`, Linux: `Time
+to live exceeded`, IOS's ping: `&`). When two DHCP servers hear a
+Discover, both offer and the client takes the first, as with a rogue
+server; DHCP snooping stops the untrusted one's.
 
 Display filters (`-Y`, for `show`): `arp`, `icmp`, `udp`, `tcp`, `dns`, `dhcp`, `http`, `telnet`,
 `ssh`, `tls`, `syslog`, `vlan`, `stp`, `cdp`, `lldp`, `ospf`, `hsrp`,

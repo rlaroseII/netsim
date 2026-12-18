@@ -169,6 +169,8 @@ static void iface_text(Buf *b, const Device *d, int i)
     }
     v6_if_text(b, d, i);
     ospf6_if_text(b, d, i);
+    if (f->unreach_off)
+        buf_adds(b, " no ip unreachables\n");
     if (f->cdp_off)
         buf_adds(b, " no cdp enable\n");
     buf_adds(b, "!\n");
@@ -519,9 +521,9 @@ static void show_ip_if(Session *s, int i)
            "  Local Proxy ARP is disabled\n"
            "  Security level is default\n"
            "  Split horizon is enabled\n"
-           "  ICMP redirects are always sent\n"
-           "  ICMP unreachables are always sent\n"
-           "  ICMP mask replies are never sent\n"
+           "  ICMP redirects are always sent\n");
+    outf(s, "  ICMP unreachables are %s sent\n", f->unreach_off ? "never" : "always");
+    out(s, "  ICMP mask replies are never sent\n"
            "  IP fast switching is enabled\n"
            "  IP Flow switching is disabled\n"
            "  IP CEF switching is enabled\n"
