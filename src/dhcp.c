@@ -206,7 +206,7 @@ static int offer_from(Device *d, int i, int rdev, int j, Offer *o)
     o->srv_if = srv_if;
     o->p = p;
     o->a = a;
-    o->giaddr = giaddr;
+    o->giaddr = srv == r ? 0 : giaddr;     /* the relay's address: none when the router is the server */
     o->sip = srv == r ? giaddr : srv->ifs[srv_if].ip;
     return 0;
 }

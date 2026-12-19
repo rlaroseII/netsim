@@ -2395,6 +2395,10 @@ class PcCaptures(unittest.TestCase):
         with open(dest, 'rb') as f:
             self.assertEqual(f.read(4), bytes([0xd4, 0xc3, 0xb2, 0xa1]))
         self.assertIn('has no file', ns('capture', 'save', dest, 'LIN1:nope.pcap'))
+        # -r with -w: what the filter keeps, into a file of its own
+        out = ex('LIN1', "tcpdump -nn -r dns.pcap -w answers.pcap 'udp src port 53'", 'tcpdump -nn -r answers.pcap')
+        self.assertIn('2/0/0', out)
+        self.assertNotIn('A? www', out)
         ex('LIN1', 'rm dns.pcap d.pcap')
         self.assertNotIn('dns.pcap', ex('LIN1', 'ls'))
 
@@ -2430,6 +2434,14 @@ class PcCaptures(unittest.TestCase):
         out = ex('LIN1', 'sudo tcpdump -nn -c 1 stp')
         self.assertIn('1 packet captured', out)
         self.assertNotIn('^C', out)
+
+    def test_dhcp_verbose(self):
+        out = ex('LIN1', 'sudo tcpdump -nn -v -w d.pcap port 67 or port 68 &', 'sudo dhclient eth0', 'kill %1',
+                 'tcpdump -nn -v -r d.pcap')
+        self.assertIn('BOOTP/DHCP, Request from', out)
+        self.assertIn('DHCP-Message (53), length 1: Offer', out)
+        self.assertIn('Server-ID (54), length 4: 192.168.1.1', out)
+        self.assertNotIn('Gateway-IP', out)                      # R1 is the server: no relay, giaddr 0
 
     def test_mac(self):
         out = ex('MAC1', 'sudo tcpdump -i en0 -nn -w m.pcap icmp &', 'ping -c 1 10.2.2.100', 'kill %1',

@@ -2924,7 +2924,7 @@ void cap_host(const char *args, Buf *o)
         return;
     }
     buf_adds(o, "ERR capture start DEV IF [in|out|both] [-f FILTER] | wait SECONDS | stop [DEV IF] | show [DEV IF] [-V] [-x] [-c N] [-Y FILTER] | "
-                "save FILE.pcap [DEV IF] | list | clear [DEV IF]\n");
+                "save FILE.pcap [DEV IF] | save FILE.pcap PC:FILE (a PC's tcpdump -w file) | list | clear [DEV IF]\n");
 }
 
 /* --- IOS: monitor capture ------------------------------------------------------------------------ */
@@ -4058,15 +4058,44 @@ void cap_pc_tcpdump(Session *s, char **t, int n, int sudo, int tshark)
                 return;
             }
             buf_printf(&o, "reading from file %s, link-type EN10MB (Ethernet), snapshot length 65535\n", op.rfile);
+            if (op.wfile[0] && strchr(op.wfile, '/')) {
+                outf(s, "tcpdump: %s: netsim keeps a PC's files in its home folder: name it without a /\n", op.wfile);
+                buf_free(&o);
+                cap_free(&c);
+                return;
+            }
             Ctx *x = xcalloc(1, sizeof *x);
+            Capture kept;           /* -r with -w: the frames the filter keeps, into a new file */
+            memset(&kept, 0, sizeof kept);
+            kept.t0 = c.t0;
             int shown = 0;
             for (int i = 0; i < c.n && (!op.count || shown < op.count); i++) {
                 if (filter[0] && !bpf_keeps(filter, c.f[i].b, c.f[i].len))
                     continue;
-                td_line(x, &c.f[i], c.t0 + c.f[i].t, &op, &o);
+                if (op.wfile[0]) {
+                    if (kept.n == kept.cap) {
+                        kept.cap = kept.cap ? kept.cap * 2 : 64;
+                        kept.f = xrealloc(kept.f, (size_t)kept.cap * sizeof *kept.f);
+                    }
+                    Frame fr = c.f[i];
+                    fr.b = xmalloc((size_t)fr.len);
+                    memcpy(fr.b, c.f[i].b, (size_t)fr.len);
+                    kept.f[kept.n++] = fr;
+                } else
+                    td_line(x, &c.f[i], c.t0 + c.f[i].t, &op, &o);
                 shown++;
             }
             free(x);
+            if (op.wfile[0]) {
+                Buf raw = { 0 }, enc = { 0 };
+                pcap_bytes(&kept, kept.n, &raw);
+                b64((const uint8_t *)raw.s, raw.len, &enc);
+                if (file_put(s->dev, op.wfile, enc.s ? enc.s : "") < 0)
+                    buf_printf(&o, "tcpdump: %s: No space left on device\n", op.wfile);
+                buf_free(&raw);
+                buf_free(&enc);
+                cap_free(&kept);
+            }
         }
         out(s, o.s ? o.s : "");
         buf_free(&o);

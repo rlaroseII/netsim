@@ -32,7 +32,8 @@ static void usage(void)
           "              plug DEV PORT DEV PORT | unplug DEV PORT\n"
           "              diagram [--watch] [--color] | status | reset | stop | serve\n"
           "              capture start DEV PORT [in|out|both] | stop [DEV PORT] | list | clear [DEV PORT]\n"
-          "              capture show [DEV PORT] [-V] [-x] [-c N] [-Y FILTER] | save FILE.pcap [DEV PORT]\n",
+          "              capture show [DEV PORT] [-V] [-x] [-c N] [-Y FILTER] | save FILE.pcap [DEV PORT]\n"
+          "              capture save FILE.pcap PC:FILE    (a file a PC's tcpdump -w wrote)\n",
           stderr);
 }
 
