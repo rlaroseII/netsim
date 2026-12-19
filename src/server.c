@@ -317,6 +317,7 @@ static void session_free(Session *s)
     vty_forget_session(s);
     if (!s)
         return;
+    cap_session_gone(s);
     for (int i = 0; i < s->nhist; i++)
         free(s->hist[i]);
     buf_free(&s->out);

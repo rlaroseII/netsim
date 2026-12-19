@@ -66,6 +66,7 @@ int cap_udp_frame(uint8_t *b, const uint8_t *dmac, const uint8_t *smac, uint32_t
 int cap_dhcp_msg(uint8_t *b, int type, uint32_t xid, const uint8_t *chaddr, uint32_t ciaddr, uint32_t yiaddr,
                  uint32_t giaddr, uint32_t server, uint32_t mask, uint32_t gw, uint32_t dns, uint32_t want);
 void cap_dns_payload(const char *name, int type, const char *ans, int nx);   /* into capx.req/rep */
+int cap_dns_last_id(void);      /* the last query's ID on the wire (dig shows it) */
 
 /* the host's `netsim capture ...` and IOS's monitor capture */
 void cap_host(const char *args, Buf *out);
@@ -87,5 +88,13 @@ int net_udp_exchange(Device *src, uint32_t dst, int sport, int dport, const uint
                      const uint8_t *rep, int plen);
 void net_cap_l2(Device *d, int i, Device *to, int ti, int toward_d, const uint8_t *frame, int len);
 const uint8_t *if_mac(const Device *d, int i);
+
+
+/* tcpdump and tshark on a Linux or macOS PC (pc_unix.c calls these) */
+void cap_pc_tcpdump(Session *s, char **t, int n, int sudo, int tshark);
+int cap_pc_jobs(Session *s, char **t, int n, int sudo);    /* jobs, kill, fg, pkill, killall: 1 if one */
+void cap_pc_flush(Session *s);          /* after a command: the background captures' new lines */
+void cap_session_gone(Session *s);      /* its shell is gone: so are its jobs */
+int cap_save_pc_file(const char *dest, const char *spec, char *err, size_t en);    /* spec: PC:FILE */
 
 #endif

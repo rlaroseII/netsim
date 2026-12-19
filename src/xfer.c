@@ -19,7 +19,7 @@
 
 /* --- files ------------------------------------------------------------------------------------------- */
 
-static int file_find(const Device *d, const char *name)
+int file_find(const Device *d, const char *name)
 {
     for (int k = 0; k < d->nfiles; k++)
         if (!strcmp(d->files[k].name, name))

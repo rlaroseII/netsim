@@ -113,9 +113,13 @@ IOS's layouts. A command IOS has and netsim does not simulate says so.
   -getinfo|-setmanual|-setdhcp|-getdnsservers|-setdnsservers Ethernet`,
   `netstat -rn`, `route -n get default`, `arp -a`, `scutil --dns`; on both,
   `ping` (`-c`), `traceroute` (UDP), `dig` (`+short`, `-x`, `@server`, a
-  type), BIND's `nslookup`, `curl`, `ssh`, `scp`. Changes need `sudo`. They
-  answer pings with TTL 64 (Windows: 128).
-- **Packet captures**: IOS-XE's Embedded Packet Capture (`monitor capture
+  type), BIND's `nslookup`, `curl`, `ssh`, `scp`, `ls`, `rm`, and packet
+  capture as on a server: `sudo tcpdump` (`-i`, `-n`/`-nn`, `-c`, `-w`,
+  `-r`, `-v`, `-e`, `-D`, a filter, `&`), `tshark -r FILE [-Y F] [-V]`
+  (Linux), `jobs`, `kill %1`, `fg`, `sudo pkill tcpdump` (see Captures).
+  Changes need `sudo`. They answer pings with TTL 64 (Windows: 128).
+- **Packet captures**: tcpdump and tshark on the Linux and macOS PCs,
+  IOS-XE's Embedded Packet Capture (`monitor capture
   NAME interface IF both|in|out`, `match any`, `start`, `stop`, `clear`,
   `export flash:NAME.pcap`, `show monitor capture NAME buffer
   brief|detailed|dump [display-filter "FILTER"]`), and the host's `netsim
@@ -178,6 +182,51 @@ its first IPv4 address, AAAA from its first global IPv6 one, PTR back).
 
 ## Captures
 
+Where a real network captures, netsim does too: on a server with tcpdump,
+on a Cisco router or switch with Embedded Packet Capture, and anywhere else
+with a tap (the host's `netsim capture`, what a SPAN port or a tap gives
+you on real gear).
+
+On a Linux or macOS PC, as on a server:
+
+```
+sudo tcpdump -i eth0 -nn -w dns.pcap port 53 &   # [1] 2417, listening on eth0, ...
+dig www.example.com                              # the traffic
+kill %1                                          # 2 packets captured ... [1]+  Done
+tcpdump -nn -r dns.pcap                          # reading a file needs no root
+tshark -r dns.pcap -Y "dns.flags.response == 1"  # Wireshark's filters on it (Linux)
+sudo tcpdump -nn icmp &                          # no -w: its lines come out as packets arrive
+sudo tcpdump -nn -c 5 stp                        # in the foreground: until -c, or ten seconds, then ^C
+```
+
+Capturing needs root (`sudo`), as it does on a real one; `jobs`, `kill %1`,
+`fg` and `sudo pkill tcpdump` end a background capture, which prints its
+counts as tcpdump does. Without `-w`, the lines a background capture has
+come out after each command's output and on Enter, where they would appear
+between prompts. A foreground capture holds the terminal, so netsim lets
+ten seconds of lab time pass (or until `-c`) and stops it as Ctrl-C would.
+A file `-w` writes is the PC's (`ls`, `rm`, `scp`), and is whole once the
+capture stops (tcpdump buffers); `netsim capture save out.pcap PC2:dns.pcap`
+copies it to your own machine, where scp would fetch it from a server.
+tcpdump prints its own format (`Flags [S.]`, `30360+ A? www.example.com.`,
+`BOOTP/DHCP, Request from ...`, `-v`'s TTL and DHCP options), tshark
+Wireshark's.
+
+On a router or switch, Embedded Packet Capture (IOS-XE; a 2960's IOS has
+only SPAN, so the switch's EPC stands in for a SPAN session to a laptop):
+
+```
+monitor capture CAP interface GigabitEthernet0/1 both
+monitor capture CAP match any
+monitor capture CAP start
+show monitor capture CAP buffer brief
+show monitor capture CAP buffer display-filter "dhcp"
+monitor capture CAP stop
+monitor capture CAP export flash:cap.pcap
+```
+
+Anywhere, from the host (a tap):
+
 ```
 netsim capture start PC1 eth0          # or R1 Gi0/0, SW1 Gi0/1: any port (in|out|both)
 netsim capture start PC1 eth0 -f "port 53 or arp"   # keep only what tcpdump's filter takes
@@ -234,11 +283,15 @@ to live exceeded`, IOS's ping: `&`). When two DHCP servers hear a
 Discover, both offer and the client takes the first, as with a rogue
 server; DHCP snooping stops the untrusted one's.
 
-Display filters (`-Y`, for `show`): `arp`, `icmp`, `udp`, `tcp`, `dns`, `dhcp`, `http`, `telnet`,
+Display filters (`-Y` for `show` and tshark, EPC's display-filter): `arp`, `icmp`, `udp`, `tcp`, `dns`, `dhcp`, `http`, `telnet`,
 `ssh`, `tls`, `syslog`, `vlan`, `stp`, `cdp`, `lldp`, `ospf`, `hsrp`,
 `vrrp`, `ipv6`, `icmpv6`, `ip.addr==`,
 `ip.src==`, `ip.dst==`, `tcp.port==`, `udp.port==`, `vlan.id==`, `ip.ttl==`,
-`icmp.type==`, `arp.opcode==`, joined with `&&`, `||`, `!`.
+`icmp.type==`, `icmp.code==`, `arp.opcode==`, `ip.proto==`, `tcp.srcport==`,
+`tcp.dstport==`, `udp.srcport==`, `udp.dstport==`, `tcp.flags.syn==`,
+`tcp.flags.ack==`, `tcp.flags.reset==`, `tcp.flags.fin==`,
+`dns.flags.response==`, `dns.flags.rcode==`, `dns.qry.name==`, `dns.id==`,
+`dhcp.option.dhcp==` (1 Discover ... 5 ACK), joined with `&&`, `||`, `!`.
 
 ## Build
 

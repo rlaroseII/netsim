@@ -50,6 +50,7 @@ typedef struct {
     int unsorted;
     long serial;            /* the order captures were started */
     char bpf[256];          /* the host's capture: tcpdump's filter for what it keeps ("" all) */
+    int job;                /* a PC's tcpdump or tshark: the PC's, not the host's */
 } Capture;
 
 #define NCAP 8
@@ -91,8 +92,11 @@ static void cap_free(Capture *c)
     memset(c, 0, sizeof *c);
 }
 
+static void jobs_reset(void);
+
 void cap_reset(void)
 {
+    jobs_reset();
     for (int k = 0; k < NCAP; k++)
         cap_free(&C[k]);
     memset(&capx, 0, sizeof capx);
@@ -616,6 +620,11 @@ static int type_of(const char *w)
         if (!strcmp(w, T[k]))
             return k;
     return 0;
+}
+
+int cap_dns_last_id(void)
+{
+    return dns_id;
 }
 
 void cap_dns_payload(const char *name, int type, const char *ans, int nx)
@@ -1922,7 +1931,41 @@ static int term(const Dec *d, const char *t)
             r = d->proto == P_TCP && !!(d->flags & TH_SYN) == n;
         else if (!strcmp(k, "tcp.flags.reset"))
             r = d->proto == P_TCP && !!(d->flags & TH_RST) == n;
-        else if (!strcmp(k, "eth.addr")) {
+        else if (!strcmp(k, "tcp.flags.ack"))
+            r = d->proto == P_TCP && !!(d->flags & TH_ACK) == n;
+        else if (!strcmp(k, "tcp.flags.fin"))
+            r = d->proto == P_TCP && !!(d->flags & TH_FIN) == n;
+        else if (!strcmp(k, "tcp.srcport") || !strcmp(k, "tcp.dstport"))
+            r = d->proto == P_TCP && (k[4] == 's' ? d->sport : d->dport) == n;
+        else if (!strcmp(k, "udp.srcport") || !strcmp(k, "udp.dstport"))
+            r = d->proto == P_UDP && (k[4] == 's' ? d->sport : d->dport) == n;
+        else if (!strcmp(k, "icmp.code"))
+            r = d->proto == P_ICMP && d->icode == n;
+        else if (!strcmp(k, "ip.proto"))
+            r = d->ip && d->proto == n;
+        else if (!strncmp(k, "dns.", 4)) {
+            const char *pr = d->ip || d->ip6 ? app(d) : "";
+            if (strcmp(pr, "DNS") || d->paylen < 12)
+                r = 0;
+            else {
+                const uint8_t *m = d->b + d->pay;
+                unsigned fl = get16(m + 2);
+                if (!strcmp(k, "dns.flags.response"))
+                    r = (int)(fl >> 15) == n;
+                else if (!strcmp(k, "dns.flags.rcode"))
+                    r = (int)(fl & 15) == n;
+                else if (!strcmp(k, "dns.id"))
+                    r = (int)get16(m) == (int)strtol(v, NULL, 0);
+                else if (!strcmp(k, "dns.qry.name")) {
+                    char qn[256];
+                    dns_name(m, d->paylen, 12, qn, sizeof qn);
+                    r = !strcasecmp(qn, v);
+                }
+            }
+        } else if (!strcmp(k, "dhcp.option.dhcp")) {
+            const char *pr = d->ip ? app(d) : "";
+            r = !strcmp(pr, "DHCP") && d->paylen >= 240 && dhcp_type(d->b + d->pay, d->paylen) == n;
+        } else if (!strcmp(k, "eth.addr")) {
             char a1[24], a2[24];
             mac_s(d->dmac, a1);
             mac_s(d->smac, a2);
@@ -2639,7 +2682,7 @@ static Capture *host_find(const char *dev, const char *ifn)
     Capture *best = NULL;
     for (int k = 0; k < NCAP; k++) {
         Capture *c = &C[k];
-        if (!c->used || c->ios)
+        if (!c->used || c->ios || c->job)
             continue;
         if (dev) {
             Device *d = dev_find(dev);
@@ -2785,7 +2828,8 @@ void cap_host(const char *args, Buf *o)
             settle(c);
             any = 1;
             buf_printf(o, "%-20s %-22s %s, %d frames%s%s%s\n", c->ios ? c->name : c->name, cap_port_name(c),
-                       c->running ? "running" : "stopped", c->n, c->ios ? " (monitor capture on the device)" : "",
+                       c->running ? "running" : "stopped", c->n, c->ios ? " (monitor capture on the device)"
+                                                                         : c->job ? " (tcpdump on the PC)" : "",
                        c->bpf[0] ? ", filter: " : "", c->bpf);
         }
         if (!any)
@@ -2798,7 +2842,7 @@ void cap_host(const char *args, Buf *o)
         if (n == 1) {
             int k2 = 0;
             for (int k = 0; k < NCAP; k++)
-                if (C[k].used && !C[k].ios && C[k].running) {
+                if (C[k].used && !C[k].ios && !C[k].job && C[k].running) {
                     stop_cap(&C[k]);
                     k2++;
                 }
@@ -2816,7 +2860,7 @@ void cap_host(const char *args, Buf *o)
     if (!strcmp(verb, "clear")) {
         if (n == 1) {
             for (int k = 0; k < NCAP; k++)
-                if (C[k].used && !C[k].ios)
+                if (C[k].used && !C[k].ios && !C[k].job)
                     cap_free(&C[k]);
             buf_adds(o, "OK\n");
             return;
@@ -2829,6 +2873,14 @@ void cap_host(const char *args, Buf *o)
     if (!strcmp(verb, "save")) {
         if (n < 2) {
             buf_adds(o, "ERR capture save FILE.pcap [DEVICE INTERFACE]\n");
+            return;
+        }
+        if (n == 3 && strchr(a[2], ':')) {      /* a PC's file: what tcpdump -w wrote there */
+            char err[300];
+            if (cap_save_pc_file(a[1], a[2], err, sizeof err) < 0)
+                buf_printf(o, "ERR %s\n", err);
+            else
+                buf_printf(o, "OK %s copied to %s\n", a[2], a[1]);
             return;
         }
         if (!c) {
@@ -3080,5 +3132,1089 @@ int sh_moncap(Session *s, char **v, int n, int neg)
         render(c, V_HEX, filter, 0, &o);
     out(s, o.s ? o.s : "");
     buf_free(&o);
+    return 0;
+}
+
+/* --- tcpdump and tshark on the lab's Linux and macOS PCs ------------------------------------------
+ * What a sysadmin types on a server: sudo tcpdump -i eth0 -nn -w dns.pcap port 53 &, make the traffic,
+ * kill %1, then tcpdump -nn -r dns.pcap or tshark -r dns.pcap -Y dns. A background capture is a job of
+ * the shell that started it; its lines (without -w) come out after the next command's, as they would
+ * between prompts. A file it writes is the PC's (ls, scp), and netsim capture save DEST PC:FILE copies
+ * it out to your own machine. */
+
+typedef struct {
+    int nn, v, e, any, count, tshark, x;
+    char wfile[64], rfile[64], ifn[16];
+    char dfilter[128];      /* tshark -Y on a live capture */
+} TdOpt;
+
+typedef struct {
+    int used;
+    Session *s;
+    int dev, no, pid;
+    Capture *c;
+    TdOpt o;
+    int shown;
+    Ctx *x;
+    char cmd[200];
+} Job;
+
+#define NJOB 8
+static Job J[NJOB];
+static int next_pid = 2417;
+
+static void jobs_reset(void)
+{
+    for (int k = 0; k < NJOB; k++)
+        free(J[k].x);
+    memset(J, 0, sizeof J);
+}
+
+static const char *td_port(int p, int nn, char *buf)
+{
+    static const struct { int p; const char *n; } P[] = {
+        { 20, "ftp-data" }, { 21, "ftp" }, { 22, "ssh" }, { 23, "telnet" }, { 25, "smtp" }, { 49, "tacacs" },
+        { 53, "domain" }, { 67, "bootps" }, { 68, "bootpc" }, { 69, "tftp" }, { 80, "http" }, { 123, "ntp" },
+        { 161, "snmp" }, { 162, "snmp-trap" }, { 443, "https" }, { 514, "syslog" }, { 1812, "radius" } };
+    if (!nn)
+        for (size_t k = 0; k < sizeof P / sizeof P[0]; k++)
+            if (P[k].p == p)
+                return P[k].n;
+    snprintf(buf, 8, "%d", p);
+    return buf;
+}
+
+static int dhcp_opt(const uint8_t *m, int ml, int code, int *len)
+{
+    for (int o = 240; o + 1 < ml && m[o] != 255;) {
+        if (!m[o]) {
+            o++;
+            continue;
+        }
+        if (m[o] == code && o + 2 + m[o + 1] <= ml) {
+            *len = m[o + 1];
+            return o + 2;
+        }
+        o += 2 + m[o + 1];
+    }
+    return -1;
+}
+
+static void td_dns(const Dec *d, Buf *o)
+{
+    const uint8_t *m = d->b + d->pay;
+    int ml = d->paylen;
+    if (ml < 12) {
+        buf_printf(o, " [|domain]");
+        return;
+    }
+    unsigned id = get16(m), fl = get16(m + 2);
+    int qd = (int)get16(m + 4), an = (int)get16(m + 6), ns = (int)get16(m + 8), ar = (int)get16(m + 10);
+    int resp = fl >> 15, rcode = (int)(fl & 15);
+    char qn[256] = "";
+    int off = 12, qt = 1;
+    if (qd) {
+        off = dns_name(m, ml, off, qn, sizeof qn);
+        if (off + 4 <= ml)
+            qt = (int)get16(m + off);
+        off += 4;
+    }
+    static const char *RC[] = { "", " FormErr", " ServFail", " NXDomain", " NotImp", " Refused" };
+    if (!resp) {
+        buf_printf(o, " %u%s %s? %s. (%d)", id, fl & 0x100 ? "+" : "", tname(qt), qn, ml);
+        return;
+    }
+    buf_printf(o, " %u%s%s%s %d/%d/%d", id, rcode < 6 ? RC[rcode] : " Error", fl & 0x400 ? "*" : "",
+               fl & 0x80 ? "" : "-", an, ns, ar);
+    for (int k = 0; k < an && off + 10 <= ml; k++) {
+        char nm[256], v[300];
+        off = dns_name(m, ml, off, nm, sizeof nm);
+        if (off + 10 > ml)
+            break;
+        int t = (int)get16(m + off), rl = (int)get16(m + off + 8), rd = off + 10;
+        if (rd + rl > ml)
+            break;
+        if (t == 1 && rl == 4)
+            ip_str(get32(m + rd), v);
+        else if (t == 28 && rl == 16)
+            ip6_str(m + rd, v, 0);
+        else {
+            char h[256];
+            dns_name(m, ml, t == 15 ? rd + 2 : rd, h, sizeof h);
+            if (t == 15)
+                snprintf(v, sizeof v, "%s. %u", h, get16(m + rd));
+            else
+                snprintf(v, sizeof v, "%s.", h);
+        }
+        buf_printf(o, "%s %s %s", k ? "," : "", tname(t), v);
+        off = rd + rl;
+    }
+    buf_printf(o, " (%d)", ml);
+}
+
+static void td_tcp(Ctx *x, const Dec *d, Buf *o)
+{
+    char fl[8];
+    int w = 0;
+    if (d->flags & TH_FIN)
+        fl[w++] = 'F';
+    if (d->flags & TH_SYN)
+        fl[w++] = 'S';
+    if (d->flags & TH_RST)
+        fl[w++] = 'R';
+    if (d->flags & TH_PSH)
+        fl[w++] = 'P';
+    if (d->flags & TH_ACK)
+        fl[w++] = '.';
+    if (!w)
+        fl[w++] = 'n', fl[w++] = 'o', fl[w++] = 'n', fl[w++] = 'e';
+    fl[w] = '\0';
+    int rev, seen;
+    Flow *f = flow(x, d, &rev);
+    seen = rev ? f->have_b : f->have_a;
+    uint32_t sq, ak;
+    tcp_rel(x, d, &sq, &ak);
+    int absolute = d->flags & TH_SYN || !seen;
+    if (absolute)
+        sq = d->seq, ak = d->ack;
+    buf_printf(o, " Flags [%s]", fl);
+    if (d->paylen > 0)
+        buf_printf(o, ", seq %u:%u", sq, sq + (uint32_t)d->paylen);
+    else if (d->flags & (TH_SYN | TH_FIN | TH_RST))
+        buf_printf(o, ", seq %u", sq);
+    if (d->flags & TH_ACK)
+        buf_printf(o, ", ack %u", ak);
+    buf_printf(o, ", win %d", d->win);
+    if (d->flags & TH_SYN)
+        buf_adds(o, ", options [mss 1460]");
+    buf_printf(o, ", length %d", d->paylen);
+    if (d->paylen > 0 && (d->sport == 80 || d->dport == 80)) {
+        const uint8_t *p = d->b + d->pay;
+        int l = 0;
+        while (l < d->paylen && p[l] != '\r' && p[l] != '\n')
+            l++;
+        if (l > 4 && (!memcmp(p, "GET ", 4) || !memcmp(p, "POST", 4) || !memcmp(p, "HEAD", 4) || !memcmp(p, "HTTP", 4))) {
+            buf_adds(o, ": HTTP: ");
+            text_line(o, p, l, 200);
+        }
+    }
+}
+
+/* the IPv4 line's transport part, after "src > dst" */
+static void td_ip4(Ctx *x, const Dec *d, const TdOpt *op, Buf *o)
+{
+    char a[16], b[16], pa[8], pb[8];
+    ip_str(d->src, a);
+    ip_str(d->dst, b);
+    const uint8_t *t = d->b + d->l4;
+    if (d->proto == P_TCP || d->proto == P_UDP) {
+        buf_printf(o, "%s.%s > %s.%s:", a, td_port(d->sport, op->nn, pa), b, td_port(d->dport, op->nn, pb));
+        if (d->proto == P_TCP) {
+            td_tcp(x, d, o);
+            return;
+        }
+        int sp = d->sport, dp = d->dport, pl = d->paylen;
+        const uint8_t *p = d->b + d->pay;
+        if (sp == 53 || dp == 53)
+            td_dns(d, o);
+        else if ((sp == 67 || sp == 68) && (dp == 67 || dp == 68) && pl >= 240) {
+            char m[24];
+            mac_s(p + 28, m);
+            if (p[0] == 1)
+                buf_printf(o, " BOOTP/DHCP, Request from %s, length %d", m, pl);
+            else
+                buf_printf(o, " BOOTP/DHCP, Reply, length %d", pl);
+            if (op->v) {
+                int l, at;
+                char ip[16];
+                if (get32(p + 16)) {
+                    ip_str(get32(p + 16), ip);
+                    buf_printf(o, "\n\t  Your-IP %s", ip);
+                }
+                if (get32(p + 24)) {
+                    ip_str(get32(p + 24), ip);
+                    buf_printf(o, "\n\t  Gateway-IP %s", ip);
+                }
+                buf_printf(o, "\n\t  Client-Ethernet-Address %s\n\t  Vendor-rfc1048 Extensions\n\t    Magic Cookie 0x63825363", m);
+                int ty = dhcp_type(p, pl);
+                buf_printf(o, "\n\t    DHCP-Message (53), length 1: %s", ty > 0 && ty < 9 ? DHCPT[ty] : "?");
+                if ((at = dhcp_opt(p, pl, 54, &l)) > 0 && l == 4) {
+                    ip_str(get32(p + at), ip);
+                    buf_printf(o, "\n\t    Server-ID (54), length 4: %s", ip);
+                }
+                if ((at = dhcp_opt(p, pl, 50, &l)) > 0 && l == 4) {
+                    ip_str(get32(p + at), ip);
+                    buf_printf(o, "\n\t    Requested-IP (50), length 4: %s", ip);
+                }
+                if ((at = dhcp_opt(p, pl, 3, &l)) > 0 && l >= 4) {
+                    ip_str(get32(p + at), ip);
+                    buf_printf(o, "\n\t    Default-Gateway (3), length %d: %s", l, ip);
+                }
+                if ((at = dhcp_opt(p, pl, 6, &l)) > 0 && l >= 4) {
+                    ip_str(get32(p + at), ip);
+                    buf_printf(o, "\n\t    Domain-Name-Server (6), length %d: %s", l, ip);
+                }
+            }
+        } else if (sp == 123 || dp == 123)
+            buf_printf(o, " NTPv4, %s, length %d", pl && (p[0] & 7) == 3 ? "Client" : "Server", pl);
+        else if (dp == 514 && pl > 3 && p[0] == '<')
+            buf_printf(o, " SYSLOG, length: %d", pl);
+        else
+            buf_printf(o, " UDP, length %d", pl);
+        return;
+    }
+    buf_printf(o, "%s > %s:", a, b);
+    if (d->proto == P_ICMP) {
+        if (d->itype == 8 || d->itype == 0)
+            buf_printf(o, " ICMP echo %s, id %d, seq %d", d->itype == 8 ? "request" : "reply", d->iid, d->iseq);
+        else if (d->itype == 3 && d->l4len >= 28) {
+            const uint8_t *in = t + 8;
+            int ihl = (in[0] & 15) * 4, ip = in[9];
+            char h[16], pp[8];
+            ip_str(get32(in + 16), h);
+            if (d->icode == 3 && (ip == P_UDP || ip == P_TCP) && d->l4len >= 8 + ihl + 4)
+                buf_printf(o, " ICMP %s %s port %s unreachable", h, ip == P_UDP ? "udp" : "tcp",
+                           td_port((int)get16(in + ihl + 2), op->nn, pp));
+            else if (d->icode == 0)
+                buf_printf(o, " ICMP net %s unreachable", h);
+            else if (d->icode == 13)
+                buf_printf(o, " ICMP host %s unreachable - admin prohibited filter", h);
+            else
+                buf_printf(o, " ICMP host %s unreachable", h);
+        } else if (d->itype == 11)
+            buf_adds(o, " ICMP time exceeded in-transit");
+        else if (d->itype == 5)
+            buf_adds(o, " ICMP redirect");
+        else
+            buf_printf(o, " ICMP type-#%d", d->itype);
+        buf_printf(o, ", length %d", d->l4len);
+        return;
+    }
+    if (d->proto == 89) {
+        static const char *T[] = { "", "Hello", "Database Description", "LS-Request", "LS-Update", "LS-Ack" };
+        int ty = d->l4len > 1 ? t[1] : 0;
+        buf_printf(o, " OSPFv2, %s, length %d", ty >= 1 && ty <= 5 ? T[ty] : "unknown", d->l4len);
+        return;
+    }
+    if (d->proto == 112) {
+        buf_printf(o, " VRRPv%d, Advertisement, vrid %d, prio %d, length %d", d->l4len ? t[0] >> 4 : 2,
+                   d->l4len > 1 ? t[1] : 0, d->l4len > 2 ? t[2] : 0, d->l4len);
+        return;
+    }
+    buf_printf(o, " ip-proto-%d %d", d->proto, d->l4len);
+}
+
+static void td_ip6(const Dec *d, const TdOpt *op, Buf *o)
+{
+    char a[48], b[48], pa[8], pb[8];
+    ip6_str(d->src6, a, 0);
+    ip6_str(d->dst6, b, 0);
+    if (d->proto == P_UDP) {
+        buf_printf(o, "%s.%s > %s.%s:", a, td_port(d->sport, op->nn, pa), b, td_port(d->dport, op->nn, pb));
+        if (d->sport == 53 || d->dport == 53)
+            td_dns(d, o);
+        else
+            buf_printf(o, " UDP, length %d", d->paylen);
+        return;
+    }
+    buf_printf(o, "%s > %s:", a, b);
+    const uint8_t *t = d->b + d->l4;
+    if (d->proto == 58) {
+        char g[48] = "";
+        if ((d->itype == 135 || d->itype == 136) && d->l4len >= 24)
+            ip6_str(t + 8, g, 0);
+        switch (d->itype) {
+        case 128: buf_printf(o, " ICMP6, echo request, id %d, seq %d", d->iid, d->iseq); break;
+        case 129: buf_printf(o, " ICMP6, echo reply, id %d, seq %d", d->iid, d->iseq); break;
+        case 133: buf_adds(o, " ICMP6, router solicitation"); break;
+        case 134: buf_adds(o, " ICMP6, router advertisement"); break;
+        case 135: buf_printf(o, " ICMP6, neighbor solicitation, who has %s", g); break;
+        case 136: buf_printf(o, " ICMP6, neighbor advertisement, tgt is %s", g); break;
+        case 1: buf_adds(o, " ICMP6, destination unreachable"); break;
+        case 3: buf_adds(o, " ICMP6, time exceeded in-transit"); break;
+        default: buf_printf(o, " ICMP6, type-#%d", d->itype);
+        }
+        buf_printf(o, ", length %d", d->l4len);
+        return;
+    }
+    if (d->proto == 89) {
+        buf_printf(o, " OSPFv3, %s, length %d", d->l4len > 1 && t[1] == 1 ? "Hello" : "packet", d->l4len);
+        return;
+    }
+    buf_printf(o, " ip-proto-%d %d", d->proto, d->l4len);
+}
+
+/* one frame as tcpdump prints it */
+static void td_line(Ctx *x, const Frame *f, double when, const TdOpt *op, Buf *o)
+{
+    Dec dd, *d = &dd;
+    decode(d, f->b, f->len);
+    time_t sec = (time_t)when;
+    struct tm tm;
+    localtime_r(&sec, &tm);
+    buf_printf(o, "%02d:%02d:%02d.%06d ", tm.tm_hour, tm.tm_min, tm.tm_sec, (int)((when - (double)sec) * 1e6));
+    if (op->any)
+        buf_printf(o, "%-5s %-3s ", op->ifn[0] && strcmp(op->ifn, "any") ? op->ifn : "eth0", f->out ? "Out" : "In");
+    if (!d->dmac) {
+        buf_printf(o, "[|ether]\n");
+        return;
+    }
+    char sm[24], dm[24];
+    mac_s(d->smac, sm);
+    mac_s(d->dmac, dm);
+    const char *et = d->arp ? "ARP" : d->ip ? "IPv4" : d->ip6 ? "IPv6" : d->etype == 0x88cc ? "LLDP" : "Unknown";
+    if (op->e) {
+        if (d->llc)
+            buf_printf(o, "%s > %s, 802.3, length %d: ", sm, dm, f->len);
+        else if (d->vlan || d->etype != get16(d->b + 12))
+            buf_printf(o, "%s > %s, ethertype 802.1Q (0x8100), length %d: vlan %d, p %d, ethertype %s (0x%04x), ", sm, dm,
+                       f->len, d->vlan, d->pri, et, d->etype);
+        else
+            buf_printf(o, "%s > %s, ethertype %s (0x%04x), length %d: ", sm, dm, et, d->etype, f->len);
+    }
+    if (d->arp) {
+        const uint8_t *n = d->b + d->l3;
+        char a[16], b[16], m[24];
+        ip_str(get32(n + 14), a);
+        ip_str(get32(n + 24), b);
+        mac_s(n + 8, m);
+        if (d->op == 1)
+            buf_printf(o, "%sRequest who-has %s tell %s, length 28\n", op->e ? "" : "ARP, ", b, a);
+        else
+            buf_printf(o, "%sReply %s is-at %s, length 28\n", op->e ? "" : "ARP, ", a, m);
+        return;
+    }
+    if (d->ip) {
+        if (!op->e)
+            buf_adds(o, "IP ");
+        if (op->v) {
+            const char *pn = d->proto == P_TCP ? "TCP" : d->proto == P_UDP ? "UDP" : d->proto == P_ICMP ? "ICMP"
+                           : d->proto == 89 ? "OSPF" : d->proto == 112 ? "VRRP" : "unknown";
+            buf_printf(o, "(tos 0x%x, ttl %d, id %d, offset 0, flags [%s], proto %s (%d), length %d)\n    ",
+                       d->b[d->l3 + 1], d->ttl, d->ipid, d->ipflags & 0x4000 ? "DF" : "none", pn, d->proto, d->iplen);
+        }
+        td_ip4(x, d, op, o);
+        buf_adds(o, "\n");
+        return;
+    }
+    if (d->ip6) {
+        if (!op->e)
+            buf_adds(o, "IP6 ");
+        if (op->v)
+            buf_printf(o, "(hlim %d, next-header %s (%d) payload length: %d) ", d->hlim,
+                       d->proto == 58 ? "ICMPv6" : d->proto == P_UDP ? "UDP" : d->proto == 89 ? "OSPF" : "unknown",
+                       d->proto, d->l4len);
+        td_ip6(d, op, o);
+        buf_adds(o, "\n");
+        return;
+    }
+    if (d->stp) {
+        const uint8_t *p = d->b + d->stp;
+        int ver = p[2], fl = p[4];
+        char bm[24];
+        mac_s(p + 19, bm);
+        buf_printf(o, "STP %s, %s, Flags [", ver >= 2 ? "802.1w" : "802.1d", ver >= 2 ? "Rapid STP" : "Config");
+        int first = 1;
+        static const struct { int bit; const char *n; } F[] = { { 1, "Topology change" }, { 2, "Proposal" },
+            { 0x10, "Learn" }, { 0x20, "Forward" }, { 0x40, "Agreement" }, { 0x80, "Topology change ACK" } };
+        for (size_t k = 0; k < sizeof F / sizeof F[0]; k++)
+            if (fl & F[k].bit && (ver >= 2 || F[k].bit == 1 || F[k].bit == 0x80)) {
+                buf_printf(o, "%s%s", first ? "" : ", ", F[k].n);
+                first = 0;
+            }
+        if (first)
+            buf_adds(o, "none");
+        buf_printf(o, "], bridge-id %04x.%s.%04x, length %d\n", get16(p + 17), bm, get16(p + 25), ver >= 2 ? 36 : 35);
+        return;
+    }
+    if (d->cdp) {
+        const uint8_t *p = d->b + d->cdp;
+        int left = f->len - d->cdp;
+        char id[64] = "";
+        for (int at = 4; at + 4 <= left;) {
+            int ty = (int)get16(p + at), ln = (int)get16(p + at + 2);
+            if (ln < 4 || at + ln > left)
+                break;
+            if (ty == 1)
+                snprintf(id, sizeof id, "%.*s", ln - 4 < 63 ? ln - 4 : 63, (const char *)p + at + 4);
+            at += ln;
+        }
+        buf_printf(o, "CDPv%d, ttl: %ds, Device-ID '%s', length %d\n", p[0], p[1], id, left);
+        return;
+    }
+    if (d->lldp) {
+        const uint8_t *p = d->b + d->lldp;
+        int left = f->len - d->lldp;
+        char nm[64] = "";
+        for (int at = 0; at + 2 <= left;) {
+            int ty = p[at] >> 1, ln = (p[at] & 1) << 8 | p[at + 1];
+            if (!ty || at + 2 + ln > left)
+                break;
+            if (ty == 5)
+                snprintf(nm, sizeof nm, "%.*s", ln < 63 ? ln : 63, (const char *)p + at + 2);
+            at += 2 + ln;
+        }
+        buf_printf(o, "LLDP, length %d: %s\n", left, nm);
+        return;
+    }
+    if (d->llc)
+        buf_printf(o, "LLC, dsap 0x%02x, ssap 0x%02x, length %d\n", d->b[d->l3], d->b[d->l3 + 1], f->len - 14);
+    else
+        buf_printf(o, "ethertype Unknown (0x%04x), length %d\n", d->etype, f->len);
+}
+
+/* --- pcap bytes, both ways --- */
+
+static void pcap_bytes(Capture *c, int upto, Buf *o)
+{
+    static const uint8_t h[24] = { 0xd4, 0xc3, 0xb2, 0xa1, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                   0xff, 0xff, 0, 0, 1, 0, 0, 0 };
+    buf_add(o, (const char *)h, 24);
+    for (int i = 0; i < c->n && i < upto; i++) {
+        double t = c->t0 + c->f[i].t;
+        uint32_t sec = (uint32_t)t, usec = (uint32_t)((t - sec) * 1e6);
+        uint32_t r[4] = { sec, usec, (uint32_t)c->f[i].len, (uint32_t)c->f[i].len };
+        uint8_t rb[16];
+        for (int k = 0; k < 4; k++)
+            for (int j = 0; j < 4; j++)
+                rb[k * 4 + j] = (uint8_t)(r[k] >> (8 * j));
+        buf_add(o, (const char *)rb, 16);
+        buf_add(o, (const char *)c->f[i].b, (size_t)c->f[i].len);
+    }
+}
+
+static int unb64(const char *in, Buf *o)
+{
+    int v = 0, bits = 0;
+    for (; *in; in++) {
+        int c = (unsigned char)*in, k;
+        if (c >= 'A' && c <= 'Z')
+            k = c - 'A';
+        else if (c >= 'a' && c <= 'z')
+            k = c - 'a' + 26;
+        else if (c >= '0' && c <= '9')
+            k = c - '0' + 52;
+        else if (c == '+')
+            k = 62;
+        else if (c == '/')
+            k = 63;
+        else if (c == '=' || c == '\n' || c == '\r')
+            continue;
+        else
+            return -1;
+        v = v << 6 | k;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            char ch = (char)(v >> bits & 255);
+            buf_add(o, &ch, 1);
+        }
+    }
+    return 0;
+}
+
+/* a pcap file's frames into c (not a running capture: port -1); 0, or -1 when it isn't one */
+static int pcap_load(const uint8_t *p, size_t n, Capture *c)
+{
+    memset(c, 0, sizeof *c);
+    c->port = -1;
+    if (n < 24)
+        return -1;
+    int le;
+    if (p[0] == 0xd4 && p[1] == 0xc3 && p[2] == 0xb2 && p[3] == 0xa1)
+        le = 1;
+    else if (p[0] == 0xa1 && p[1] == 0xb2 && p[2] == 0xc3 && p[3] == 0xd4)
+        le = 0;
+    else
+        return -1;
+#define RD32(q) (le ? (uint32_t)(q)[0] | (uint32_t)(q)[1] << 8 | (uint32_t)(q)[2] << 16 | (uint32_t)(q)[3] << 24 : get32(q))
+    double first = -1;
+    for (size_t at = 24; at + 16 <= n;) {
+        uint32_t sec = RD32(p + at), usec = RD32(p + at + 4), cl = RD32(p + at + 8);
+        if (at + 16 + cl > n || cl > 65535)
+            break;
+        double t = sec + usec / 1e6;
+        if (first < 0)
+            first = t, c->t0 = t;
+        if (c->n == c->cap) {
+            c->cap = c->cap ? c->cap * 2 : 64;
+            c->f = xrealloc(c->f, (size_t)c->cap * sizeof *c->f);
+        }
+        uint8_t *b = xmalloc(cl ? cl : 1);
+        memcpy(b, p + at + 16, cl);
+        c->f[c->n++] = (Frame){ t - first, (int)cl, 0, b };
+        at += 16 + cl;
+    }
+#undef RD32
+    return 0;
+}
+
+static void job_write(Job *j, int upto)
+{
+    Device *d = &LAB.devs[j->dev];
+    Buf raw = { 0 }, enc = { 0 };
+    pcap_bytes(j->c, upto, &raw);
+    b64((const uint8_t *)raw.s, raw.len, &enc);
+    file_put(d, j->o.wfile, enc.s ? enc.s : "");
+    buf_free(&raw);
+    buf_free(&enc);
+}
+
+/* the lines a live capture has that it hasn't printed; at most its -c */
+static void job_lines(Job *j, Buf *o)
+{
+    Capture *c = j->c;
+    settle(c);
+    int upto = j->o.count && c->n > j->o.count ? j->o.count : c->n;
+    if (j->o.wfile[0]) {
+        j->shown = upto;
+        return;
+    }
+    for (; j->shown < upto; j->shown++) {
+        if (j->o.tshark) {
+            Dec d;
+            decode(&d, c->f[j->shown].b, c->f[j->shown].len);
+            Buf inf = { 0 };
+            const char *pr;
+            info(j->x, &d, j->shown + 1, &inf, &pr);
+            if (!match(&d, j->o.dfilter)) {
+                buf_free(&inf);
+                continue;
+            }
+            char s[48], t[48];
+            if (d.ip) {
+                ip_str(d.src, s);
+                ip_str(d.dst, t);
+            } else if (d.ip6) {
+                ip6_str(d.src6, s, 0);
+                ip6_str(d.dst6, t, 0);
+            } else if (d.dmac) {
+                mac_s(d.smac, s);
+                if (is_bcast(d.dmac))
+                    snprintf(t, sizeof t, "Broadcast");
+                else
+                    mac_s(d.dmac, t);
+            } else
+                s[0] = t[0] = '\0';
+            buf_printf(o, "%5d %10.6f %15s → %-15s %-7s %4d %s\n", j->shown + 1, c->f[j->shown].t, s, t, pr,
+                       c->f[j->shown].len, inf.s ? inf.s : "");
+            buf_free(&inf);
+        } else
+            td_line(j->x, &c->f[j->shown], c->t0 + c->f[j->shown].t, &j->o, o);
+    }
+}
+
+static void job_end(Job *j, Buf *o, int notify, const char *how)
+{
+    Capture *c = j->c;
+    job_lines(j, o);
+    stop_cap(c);
+    int got = j->o.count && c->n > j->o.count ? j->o.count : c->n;
+    if (j->o.wfile[0])
+        job_write(j, got);
+    if (j->o.tshark)
+        buf_printf(o, "%d packet%s captured\n", got, got == 1 ? "" : "s");
+    else
+        buf_printf(o, "%d packet%s captured\n%d packet%s received by filter\n0 packets dropped by kernel\n", got,
+                   got == 1 ? "" : "s", c->n, c->n == 1 ? "" : "s");
+    if (notify)
+        buf_printf(o, "[%d]+  %-24s%s\n", j->no, how, j->cmd);
+    cap_free(c);
+    free(j->x);
+    memset(j, 0, sizeof *j);
+}
+
+void cap_session_gone(Session *s)
+{
+    for (int k = 0; k < NJOB; k++)
+        if (J[k].used && J[k].s == s) {
+            Buf o = { 0 };
+            job_end(&J[k], &o, 0, "");
+            buf_free(&o);
+        }
+}
+
+/* after each command: what the background captures have to say */
+void cap_pc_flush(Session *s)
+{
+    for (int k = 0; k < NJOB; k++) {
+        Job *j = &J[k];
+        if (!j->used || j->s != s || j->dev != dev_index(s->dev))
+            continue;
+        Buf o = { 0 };
+        job_lines(j, &o);
+        if (j->o.count && j->c->n >= j->o.count)
+            job_end(j, &o, 1, "Done");
+        if (o.s)
+            out(s, o.s);
+        buf_free(&o);
+    }
+}
+
+/* a file on the PC: its frames, or -1 and the error said */
+static int pc_pcap(Session *s, const char *prog, const char *name, Capture *c)
+{
+    Device *d = s->dev;
+    int k = file_find(d, name);
+    if (k < 0) {
+        if (!strcmp(prog, "tshark"))
+            outf(s, "tshark: The file \"%s\" doesn't exist.\n", name);
+        else
+            outf(s, "tcpdump: %s: No such file or directory\n", name);
+        return -1;
+    }
+    Buf raw = { 0 };
+    if (unb64(d->files[k].data ? d->files[k].data : "", &raw) < 0 ||
+        pcap_load((const uint8_t *)(raw.s ? raw.s : ""), raw.len, c) < 0) {
+        buf_free(&raw);
+        if (!strcmp(prog, "tshark"))
+            outf(s, "tshark: The file \"%s\" isn't a capture file in a format TShark understands.\n", name);
+        else
+            outf(s, "tcpdump: %s: unknown file format\n", name);
+        return -1;
+    }
+    buf_free(&raw);
+    return 0;
+}
+
+static int job_no(Session *s)
+{
+    int no = 1;
+    for (int k = 0; k < NJOB; k++)
+        if (J[k].used && J[k].s == s && J[k].no >= no)
+            no = J[k].no + 1;
+    return no;
+}
+
+static Job *job_find(Session *s, const char *spec)
+{
+    Job *last = NULL;
+    for (int k = 0; k < NJOB; k++)
+        if (J[k].used && J[k].s == s && (!last || J[k].no > last->no))
+            last = &J[k];
+    if (!spec || !strcmp(spec, "%%") || !strcmp(spec, "%+") || !strcmp(spec, "%"))
+        return last;
+    int no = atoi(spec + (*spec == '%'));
+    for (int k = 0; k < NJOB; k++)
+        if (J[k].used && J[k].s == s && (*spec == '%' ? J[k].no == no : J[k].pid == no))
+            return &J[k];
+    return NULL;
+}
+
+/* tcpdump or tshark: start a capture on the PC (background with &, or ten seconds in the foreground) */
+static void pc_live(Session *s, const TdOpt *op, const char *filter, const char *dfilter, int bg, const char *cmdline)
+{
+    Device *d = s->dev;
+    int mac = d->os == OS_MAC;
+    const char *ifn = op->ifn[0] ? op->ifn : mac ? "en0" : "eth0";
+    if (strcmp(ifn, mac ? "en0" : "eth0") && strcmp(ifn, "any")) {
+        if (op->tshark)
+            outf(s, "Capturing on '%s'\ntshark: The capture session could not be initiated on interface '%s' "
+                    "(No such device exists).\n", ifn, ifn);
+        else
+            outf(s, "tcpdump: %s: No such device exists\n(SIOCGIFHWADDR: No such device)\n", ifn);
+        return;
+    }
+    char why[160];
+    bpf_check(filter, why, sizeof why);
+    if (why[0]) {
+        if (op->tshark)
+            outf(s, "tshark: Invalid capture filter \"%s\" for interface '%s'.\n\nThat string isn't a valid capture "
+                    "filter (%s).\n", filter, ifn, why);
+        else
+            outf(s, "tcpdump: can't parse filter expression: %s\n", why);
+        return;
+    }
+    Job *j = NULL;
+    for (int k = 0; k < NJOB && !j; k++)
+        if (!J[k].used)
+            j = &J[k];
+    Capture *c = slot();
+    if (!j || !c) {
+        outf(s, "%s: can't open more captures here: stop one first (jobs, kill %%1)\n", op->tshark ? "tshark" : "tcpdump");
+        return;
+    }
+    memset(c, 0, sizeof *c);
+    c->used = 1;
+    c->job = 1;
+    c->dev = dev_index(d);
+    c->port = 0;
+    c->dirs = 3;
+    snprintf(c->name, sizeof c->name, "%.20s %.15s", d->name, ifn);
+    snprintf(c->bpf, sizeof c->bpf, "%s", filter);
+    start(c);
+    memset(j, 0, sizeof *j);
+    j->used = 1;
+    j->s = s;
+    j->dev = dev_index(d);
+    j->c = c;
+    j->o = *op;
+    j->x = xcalloc(1, sizeof *j->x);
+    j->no = job_no(s);
+    j->pid = next_pid;
+    next_pid += 7;
+    snprintf(j->cmd, sizeof j->cmd, "%s", cmdline);
+    snprintf(j->o.dfilter, sizeof j->o.dfilter, "%s", dfilter);
+    if (op->wfile[0])
+        job_write(j, 0);    /* the file is there from the start, its header only until the buffer is written */
+    Buf o = { 0 };
+    if (bg)
+        buf_printf(&o, "[%d] %d\n", j->no, j->pid);
+    if (op->tshark)
+        buf_printf(&o, "Capturing on '%s'\n", ifn);
+    else {
+        if (!op->v && !op->wfile[0])
+            buf_adds(&o, "tcpdump: verbose output suppressed, use -v[v]... for full protocol decode\n");
+        if (!strcmp(ifn, "any"))
+            buf_adds(&o, "listening on any, link-type LINUX_SLL2 (Linux cooked v2), snapshot length 262144 bytes\n");
+        else
+            buf_printf(&o, "listening on %s, link-type EN10MB (Ethernet), snapshot length 262144 bytes\n", ifn);
+    }
+    if (!bg) {
+        /* nothing else can happen while it holds the terminal: the lab's own traffic for ten seconds (or until
+         * -c), then Ctrl-C */
+        for (int t = 0; t < 10 && !(op->count && c->n >= op->count); t++)
+            cap_tick(1);
+        settle(c);
+        job_lines(j, &o);
+        if (!(op->count && c->n >= op->count))
+            buf_adds(&o, "^C\n");
+        job_end(j, &o, 0, "");
+    }
+    out(s, o.s ? o.s : "");
+    buf_free(&o);
+}
+
+static void unquote(char *f)
+{
+    char *w = f;
+    for (const char *r = f; *r; r++)
+        if (*r != '"' && *r != '\'')
+            *w++ = *r;
+    *w = '\0';
+}
+
+/* tcpdump [-i IF] [-n|-nn] [-c N] [-w FILE] [-r FILE] [-v] [-e] [-D] [filter] [&] */
+void cap_pc_tcpdump(Session *s, char **t, int n, int sudo, int tshark)
+{
+    Device *d = s->dev;
+    int mac = d->os == OS_MAC;
+    const char *prog = tshark ? "tshark" : "tcpdump";
+    TdOpt op;
+    memset(&op, 0, sizeof op);
+    op.tshark = tshark;
+    int bg = 0, list = 0, detail = 0, nf = 0;
+    char filter[256] = "", dfilter[256] = "", cmdline[200];
+    char *fw[32];
+    /* the line as typed, for jobs */
+    Buf cl = { 0 };
+    if (sudo)
+        buf_adds(&cl, "sudo ");
+    for (int i = 0; i < n; i++) {
+        size_t l = strlen(t[i]);
+        if (i == n - 1 && l && t[i][l - 1] == '&') {
+            bg = 1;
+            if (l == 1)
+                break;
+            buf_printf(&cl, "%s%.*s", i ? " " : "", (int)l - 1, t[i]);
+            continue;
+        }
+        buf_printf(&cl, "%s%s", i ? " " : "", t[i]);
+    }
+    snprintf(cmdline, sizeof cmdline, "%s", cl.s ? cl.s : prog);
+    buf_free(&cl);
+    for (int i = 1; i < n; i++) {
+        char *a = t[i];
+        size_t l = strlen(a);
+        if (i == n - 1 && l && a[l - 1] == '&') {
+            a[l - 1] = '\0';
+            if (!a[0])
+                break;
+        }
+        if (a[0] == '-' && a[1] && strcmp(a, "-")) {
+            if (tshark && (!strcmp(a, "-Y") || !strcmp(a, "-R")) && i + 1 < n) {
+                snprintf(dfilter, sizeof dfilter, "%s", t[++i]);
+                /* -Y "dns and ip.addr == x": the words up to the next option */
+                while (i + 1 < n && t[i + 1][0] != '-' && strcmp(t[i + 1], "&")) {
+                    size_t dl = strlen(dfilter);
+                    snprintf(dfilter + dl, sizeof dfilter - dl, " %s", t[++i]);
+                }
+                continue;
+            }
+            if (tshark && !strcmp(a, "-f") && i + 1 < n) {
+                snprintf(filter, sizeof filter, "%s", t[++i]);
+                while (i + 1 < n && t[i + 1][0] != '-' && strcmp(t[i + 1], "&")) {
+                    size_t dl = strlen(filter);
+                    snprintf(filter + dl, sizeof filter - dl, " %s", t[++i]);
+                }
+                continue;
+            }
+            if (!strcmp(a, "--list-interfaces")) {
+                list = 1;
+                continue;
+            }
+            for (int k = 1; a[k]; k++) {
+                char ch = a[k];
+                if (strchr("icwrs", ch)) {
+                    const char *val = a[k + 1] ? a + k + 1 : i + 1 < n ? t[++i] : NULL;
+                    if (!val) {
+                        outf(s, "%s: option requires an argument -- '%c'\n", prog, ch);
+                        return;
+                    }
+                    size_t vl = strlen(val);
+                    char vb[64];
+                    snprintf(vb, sizeof vb, "%.*s", (int)(vl && val[vl - 1] == '&' ? vl - 1 : vl), val);
+                    if (vl && val[vl - 1] == '&')
+                        bg = 1;
+                    if (ch == 'i')
+                        snprintf(op.ifn, sizeof op.ifn, "%.15s", vb);
+                    else if (ch == 'c')
+                        op.count = atoi(vb);
+                    else if (ch == 'w')
+                        snprintf(op.wfile, sizeof op.wfile, "%s", vb);
+                    else if (ch == 'r')
+                        snprintf(op.rfile, sizeof op.rfile, "%s", vb);
+                    break;
+                }
+                if (ch == 'n')
+                    op.nn += tshark ? 2 : 1;
+                else if (ch == 'v' || ch == 'V')
+                    op.v = 1, detail = tshark && ch == 'V';
+                else if (ch == 'e')
+                    op.e = 1;
+                else if (ch == 'x' || ch == 'X')
+                    op.x = 1;
+                else if (ch == 'D')
+                    list = 1;
+                else if (strchr("lqSAtp", ch))
+                    ;
+                else {
+                    if (tshark)
+                        outf(s, "tshark: invalid option -- '%c'\nSee 'tshark -h' for usage.\n", ch);
+                    else
+                        outf(s, "tcpdump: invalid option -- '%c'\nUsage: tcpdump [-AbdDefhHIJKlLnNOpqStuUvxX#] [ -B size ] "
+                                "[ -c count ] [--count]\n\t\t[ -i interface ] [ -r file ] [ -w file ] [ expression ]\n", ch);
+                    return;
+                }
+            }
+            continue;
+        }
+        if (nf < 32)
+            fw[nf++] = a;
+    }
+    op.nn = op.nn >= 2;     /* tcpdump: -n names no hosts, -nn no ports either; the lab has no reverse DNS */
+    for (int i = 0; i < nf; i++) {
+        char *w = fw[i];
+        size_t fl = strlen(filter);
+        char clean[128];
+        size_t cw = 0;
+        for (const char *p = w; *p && cw + 1 < sizeof clean; p++)
+            if (*p != '"' && *p != '\'')
+                clean[cw++] = *p;
+        clean[cw] = '\0';
+        if (!cw)
+            continue;
+        if (tshark && !op.rfile[0])
+            snprintf(filter + fl, sizeof filter - fl, "%s%s", fl ? " " : "", clean);
+        else if (tshark)
+            snprintf(dfilter + strlen(dfilter), sizeof dfilter - strlen(dfilter), "%s%s", dfilter[0] ? " " : "", clean);
+        else
+            snprintf(filter + fl, sizeof filter - fl, "%s%s", fl ? " " : "", clean);
+    }
+    /* quotes around -Y and -f values */
+    unquote(dfilter);
+    unquote(filter);
+    if (list) {
+        if (!sudo && !tshark && !mac) {
+            outf(s, "tcpdump: no suitable device found\n");
+            return;
+        }
+        if (mac)
+            out(s, "1.en0 [Up, Running, Connected]\n2.lo0 [Up, Running, Loopback]\n3.any (Pseudo-device that "
+                   "captures on all interfaces) [Up, Running]\n");
+        else
+            out(s, tshark ? "1. eth0\n2. any\n3. lo (Loopback)\n"
+                          : "1.eth0 [Up, Running, Connected]\n2.any (Pseudo-device that captures on all interfaces) "
+                            "[Up, Running]\n3.lo [Up, Running, Loopback]\n");
+        return;
+    }
+    if (op.rfile[0]) {      /* reading a file: anyone can */
+        Capture c;
+        if (pc_pcap(s, prog, op.rfile, &c) < 0)
+            return;
+        Buf o = { 0 };
+        if (tshark) {
+            if (c.n) {
+                render(&c, detail ? V_DETAIL : op.x ? V_HEX : V_LINES, dfilter, op.count, &o);
+                if (o.s && !strcmp(o.s, "(no frames match the filter)\n"))
+                    buf_free(&o);
+            }
+        } else {
+            char why[160];
+            bpf_check(filter, why, sizeof why);
+            if (why[0]) {
+                outf(s, "tcpdump: can't parse filter expression: %s\n", why);
+                cap_free(&c);
+                return;
+            }
+            buf_printf(&o, "reading from file %s, link-type EN10MB (Ethernet), snapshot length 65535\n", op.rfile);
+            Ctx *x = xcalloc(1, sizeof *x);
+            int shown = 0;
+            for (int i = 0; i < c.n && (!op.count || shown < op.count); i++) {
+                if (filter[0] && !bpf_keeps(filter, c.f[i].b, c.f[i].len))
+                    continue;
+                td_line(x, &c.f[i], c.t0 + c.f[i].t, &op, &o);
+                shown++;
+            }
+            free(x);
+        }
+        out(s, o.s ? o.s : "");
+        buf_free(&o);
+        cap_free(&c);
+        return;
+    }
+    if (!sudo) {
+        const char *ifn = op.ifn[0] ? op.ifn : mac ? "en0" : "eth0";
+        if (tshark)
+            outf(s, "Capturing on '%s'\ntshark: Couldn't run dumpcap in child process: Permission denied\n"
+                    "(You may need to run it with sudo, or add yourself to the wireshark group.)\n", ifn);
+        else if (mac)
+            outf(s, "tcpdump: %s: You don't have permission to capture on that device\n((cannot open BPF device) "
+                    "/dev/bpf0: Permission denied)\n", ifn);
+        else
+            outf(s, "tcpdump: %s: You don't have permission to perform this capture on that device\n"
+                    "(socket: Operation not permitted)\n", ifn);
+        return;
+    }
+    if (op.wfile[0] && strchr(op.wfile, '/')) {
+        outf(s, "%s: %s: netsim keeps a PC's files in its home folder: name it without a / (ls lists them)\n", prog,
+             op.wfile);
+        return;
+    }
+    pc_live(s, &op, filter, dfilter, bg, cmdline);
+}
+
+/* jobs, kill, fg, pkill, killall: 1 if it was one of them */
+int cap_pc_jobs(Session *s, char **t, int n, int sudo)
+{
+    const char *c = t[0];
+    if (!strcmp(c, "jobs")) {
+        Job *last = job_find(s, NULL);
+        for (int no = 1; no < 64; no++)
+            for (int k = 0; k < NJOB; k++)
+                if (J[k].used && J[k].s == s && J[k].no == no) {
+                    if (n > 1 && !strcmp(t[1], "-l"))
+                        outf(s, "[%d]%c %5d Running                 %s &\n", no, &J[k] == last ? '+' : '-', J[k].pid,
+                             J[k].cmd);
+                    else
+                        outf(s, "[%d]%c  Running                 %s &\n", no, &J[k] == last ? '+' : '-', J[k].cmd);
+                }
+        return 1;
+    }
+    if (!strcmp(c, "fg")) {
+        Job *j = job_find(s, n > 1 ? t[1] : NULL);
+        if (!j) {
+            outf(s, "bash: fg: %s: no such job\n", n > 1 ? t[1] : "current");
+            return 1;
+        }
+        Buf o = { 0 };
+        buf_printf(&o, "%s\n", j->cmd);
+        for (int k = 0; k < 10 && !(j->o.count && j->c->n >= j->o.count); k++)
+            cap_tick(1);
+        job_lines(j, &o);
+        if (!(j->o.count && j->c->n >= j->o.count))
+            buf_adds(&o, "^C\n");
+        job_end(j, &o, 0, "");
+        out(s, o.s ? o.s : "");
+        buf_free(&o);
+        return 1;
+    }
+    if (!strcmp(c, "kill")) {
+        int any = 0;
+        for (int i = 1; i < n; i++) {
+            if (t[i][0] == '-')
+                continue;           /* -9, -TERM, -s: they all end it */
+            any = 1;
+            if (t[i][0] == '%' && sudo) {
+                outf(s, "kill: cannot find process \"%s\"\n", t[i]);    /* sudo's kill isn't the shell's */
+                continue;
+            }
+            Job *j = job_find(s, t[i]);
+            if (!j) {
+                if (t[i][0] == '%')
+                    outf(s, "bash: kill: %s: no such job\n", t[i]);
+                else
+                    outf(s, sudo ? "kill: (%s): No such process\n" : "bash: kill: (%s) - No such process\n", t[i]);
+                continue;
+            }
+            Buf o = { 0 };
+            job_end(j, &o, 1, "Done");
+            out(s, o.s ? o.s : "");
+            buf_free(&o);
+        }
+        if (!any)
+            out(s, "kill: usage: kill [-s sigspec | -n signum | -sigspec] pid | jobspec ... or kill -l [sigspec]\n");
+        return 1;
+    }
+    if (!strcmp(c, "pkill") || !strcmp(c, "killall")) {
+        const char *name = n > 1 ? t[n - 1] : "";
+        int found = 0;
+        for (int k = 0; k < NJOB; k++) {
+            Job *j = &J[k];
+            if (!j->used || j->dev != dev_index(s->dev) || strcmp(name, j->o.tshark ? "tshark" : "tcpdump"))
+                continue;
+            found = 1;
+            if (!sudo) {
+                if (!strcmp(c, "pkill"))
+                    outf(s, "pkill: killing pid %d failed: Operation not permitted\n", j->pid + 1);
+                else
+                    outf(s, "%s(%d): Operation not permitted\n", name, j->pid + 1);
+                continue;
+            }
+            Buf o = { 0 };
+            job_end(j, &o, j->s == s, "Done");
+            if (j == NULL || o.s)
+                out(s, o.s ? o.s : "");
+            buf_free(&o);
+        }
+        if (!found && !strcmp(c, "killall"))
+            outf(s, "%s: no process found\n", name);
+        return 1;
+    }
+    return 0;
+}
+
+/* netsim capture save DEST PC:FILE: the PC's file on your machine (what scp would fetch) */
+int cap_save_pc_file(const char *dest, const char *spec, char *err, size_t en)
+{
+    char dn[64];
+    const char *colon = strchr(spec, ':');
+    snprintf(dn, sizeof dn, "%.*s", (int)(colon - spec), spec);
+    Device *d = dev_find(dn);
+    if (!d) {
+        snprintf(err, en, "no device %s", dn);
+        return -1;
+    }
+    int k = file_find(d, colon + 1);
+    if (k < 0) {
+        snprintf(err, en, "%s has no file %s (ls on it lists its files)", d->name, colon + 1);
+        return -1;
+    }
+    Buf raw = { 0 };
+    if (unb64(d->files[k].data ? d->files[k].data : "", &raw) < 0 || raw.len < 4) {
+        buf_free(&raw);
+        snprintf(err, en, "%s's %s isn't a capture", d->name, colon + 1);
+        return -1;
+    }
+    FILE *f = fopen(dest, "wb");
+    if (!f || fwrite(raw.s, 1, raw.len, f) != raw.len) {
+        snprintf(err, en, "%s: %s", dest, strerror(errno));
+        if (f)
+            fclose(f);
+        buf_free(&raw);
+        return -1;
+    }
+    fclose(f);
+    buf_free(&raw);
     return 0;
 }

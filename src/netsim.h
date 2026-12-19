@@ -819,6 +819,7 @@ void sess_printf(Session *s, const char *fmt, ...) __attribute__((format(printf,
 
 /* a message from a device to its consoles (%LINK-3-UPDOWN ...) */
 int file_put(Device *d, const char *name, const char *data);  /* xfer.c: a PC's file, a flash file */
+int file_find(const Device *d, const char *name);                 /* xfer.c: its index, or -1 */
 void dev_log(Device *d, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 void dev_log_later(Device *d, int ms, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
 /* the server delivers them (server.c) */

@@ -639,12 +639,16 @@ void pc_run_line(Session *s, const char *line)
     char *save;
     for (char *w = strtok_r(copy, " \t", &save); w && n < 32; w = strtok_r(NULL, " \t", &save))
         t[n++] = w;
-    if (!n)
+    if (!n) {
+        if (s->dev->os != OS_WINDOWS)
+            cap_pc_flush(s);    /* Enter: whatever a background capture printed meanwhile */
         return;
+    }
     if (pc_remote(s, t, n))
         return;
     if (s->dev->os != OS_WINDOWS) {
         pc_unix_run(s, t, n);
+        cap_pc_flush(s);
         return;
     }
     if (!strcasecmp(t[0], "ipconfig")) {

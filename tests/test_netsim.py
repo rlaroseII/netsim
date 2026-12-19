@@ -2349,6 +2349,102 @@ end
 """
 
 
+class PcCaptures(unittest.TestCase):
+    """tcpdump and tshark on the PCs, as a sysadmin runs them on a server"""
+    def setUp(self):
+        lab(OS_LAB)
+        ex('LIN1', 'sudo dhclient eth0', 'ping -c 2 10.2.2.100')     # an address, and ARP warm on the way
+
+    def test_needs_root(self):
+        self.assertIn("You don't have permission to perform this capture", ex('LIN1', 'tcpdump -i eth0'))
+        self.assertIn('/dev/bpf0: Permission denied', ex('MAC1', 'tcpdump -i en0'))
+        self.assertIn('wireshark group', ex('LIN1', 'tshark -i eth0'))
+        self.assertIn('1.eth0 [Up, Running, Connected]', ex('LIN1', 'sudo tcpdump -D'))
+        self.assertIn('No such device exists', ex('LIN1', 'sudo tcpdump -i eth7'))
+        self.assertIn("can't parse filter expression", ex('LIN1', 'sudo tcpdump -nn port 53 and'))
+
+    def test_write_kill_read(self):
+        out = ex('LIN1', 'sudo tcpdump -i eth0 -nn -w dns.pcap port 53 &', 'jobs', 'dig www.example.com', 'ls',
+                 'kill %1', 'jobs')
+        self.assertRegex(out, r'\[1\] \d+\nlistening on eth0, link-type EN10MB')
+        self.assertIn('[1]+  Running                 sudo tcpdump -i eth0 -nn -w dns.pcap port 53 &', out)
+        self.assertIn('dns.pcap', out)
+        self.assertIn('2 packets captured', out)
+        self.assertIn('[1]+  Done                    sudo tcpdump -i eth0 -nn -w dns.pcap port 53', out)
+        self.assertNotIn('IP ', out)                             # -w: lines go to the file, not the screen
+        out = ex('LIN1', 'tcpdump -nn -r dns.pcap')               # reading needs no root
+        self.assertIn('reading from file dns.pcap, link-type EN10MB (Ethernet)', out)
+        self.assertRegex(out, r'\d\d:\d\d:\d\d\.\d{6} IP 192\.168\.1\.\d+\.\d+ > 10\.2\.2\.100\.53: \d+\+ A\? '
+                              r'www\.example\.com\. \(\d+\)')
+        self.assertRegex(out, r'IP 10\.2\.2\.100\.53 > .*: \d+\* 2/0/0 CNAME web\.example\.com\., A 10\.2\.2\.100')
+        self.assertIn('10.2.2.100.domain >', ex('LIN1', 'tcpdump -r dns.pcap'))     # -n alone: ports by name
+        out = ex('LIN1', 'tshark -r dns.pcap -Y "dns.flags.response == 1"')
+        self.assertIn('Standard query response', out)
+        out = ex('LIN1', 'tshark -r dns.pcap')
+        self.assertIn('Standard query 0x', out)
+        self.assertIn('Domain Name System (query)', ex('LIN1', 'tshark -r dns.pcap -V -c 1'))
+        self.assertIn('No such file or directory', ex('LIN1', 'tcpdump -r nope.pcap'))
+        # dig's ID is the one on the wire
+        dig = ex('LIN1', 'sudo tcpdump -nn -w d.pcap port 53 &', 'dig www.example.com', 'kill %1')
+        wire = ex('LIN1', 'tcpdump -nn -r d.pcap')
+        import re
+        self.assertIn(re.search(r'id: (\d+)', dig).group(1) + '+ A?', wire)
+        # out to the host, as scp would fetch it
+        dest = os.path.join(TMP, 'from-lin1.pcap')
+        self.assertIn('copied', ns('capture', 'save', dest, 'LIN1:dns.pcap'))
+        with open(dest, 'rb') as f:
+            self.assertEqual(f.read(4), bytes([0xd4, 0xc3, 0xb2, 0xa1]))
+        self.assertIn('has no file', ns('capture', 'save', dest, 'LIN1:nope.pcap'))
+        ex('LIN1', 'rm dns.pcap d.pcap')
+        self.assertNotIn('dns.pcap', ex('LIN1', 'ls'))
+
+    def test_live_lines_and_count(self):
+        out = ex('LIN1', 'sudo tcpdump -nn icmp &', 'ping -c 2 10.2.2.100', 'sudo pkill tcpdump')
+        self.assertIn('verbose output suppressed', out)
+        self.assertRegex(out, r'IP 192\.168\.1\.\d+ > 10\.2\.2\.100: ICMP echo request, id \d+, seq 1, length 64')
+        self.assertIn('ICMP echo reply, id', out)
+        self.assertLess(out.index('ping statistics'), out.index('ICMP echo request'))   # after the command's output
+        self.assertIn('4 packets captured', out)
+        out = ex('LIN1', 'sudo tcpdump -nn -c 3 tcp &', 'curl http://10.2.2.100/', 'jobs')
+        self.assertIn('Flags [S], seq', out)
+        self.assertIn('Flags [S.], seq', out)
+        self.assertRegex(out, r'Flags \[\.\], ack 1, win \d+, length 0')
+        self.assertIn('3 packets captured', out)
+        self.assertIn('[1]+  Done', out)
+        self.assertNotIn('Running', out)                         # -c 3: it ended by itself
+        out = ex('LIN1', 'sudo tcpdump -nn -v -e icmp &', 'ping -c 1 10.2.2.100', 'kill %1')
+        self.assertIn('ethertype IPv4 (0x0800)', out)
+        self.assertRegex(out, r'\(tos 0x0, ttl 64, id \d+, offset 0, flags \[\w+\], proto ICMP \(1\), length 84\)')
+
+    def test_jobs_and_foreground(self):
+        out = ex('LIN1', 'sudo tcpdump -nn &', 'fg')
+        self.assertIn('sudo tcpdump -nn\n', out)
+        self.assertIn('STP 802.1d', out)                         # ten seconds of the switch's own frames
+        self.assertIn('^C', out)
+        self.assertIn('packets captured', out)
+        out = ex('LIN1', 'sudo tcpdump -nn -w x.pcap &', 'sudo kill %1', 'pkill tcpdump', 'kill %1')
+        self.assertIn('kill: cannot find process "%1"', out)    # sudo's kill doesn't know the shell's jobs
+        self.assertIn('Operation not permitted', out)            # root's tcpdump: not yours to end
+        self.assertIn('[1]+  Done', out)
+        self.assertIn('bash: kill: %1: no such job', ex('LIN1', 'kill %1'))
+        out = ex('LIN1', 'sudo tcpdump -nn -c 1 stp')
+        self.assertIn('1 packet captured', out)
+        self.assertNotIn('^C', out)
+
+    def test_mac(self):
+        out = ex('MAC1', 'sudo tcpdump -i en0 -nn -w m.pcap icmp &', 'ping -c 1 10.2.2.100', 'kill %1',
+                 'tcpdump -nn -r m.pcap')
+        self.assertIn('listening on en0', out)
+        self.assertIn('ICMP echo request', out)
+        self.assertIn('command not found: tshark', ex('MAC1', 'tshark -r m.pcap'))
+
+    def test_not_the_hosts(self):
+        """a PC's tcpdump is the PC's: netsim capture list names it, stop and clear leave it alone"""
+        out = ns('exec', 'LIN1', input='sudo tcpdump -nn &\n')
+        self.assertIn('listening on eth0', out)
+        self.assertIn('no captures', ns('capture', 'list'))     # its shell is gone: so is it
+
+
 class Captures(unittest.TestCase):
     """Packet captures: what crosses a port, as Wireshark shows it."""
 

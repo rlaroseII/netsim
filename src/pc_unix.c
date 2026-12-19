@@ -629,7 +629,7 @@ static void dig(Session *s, char **t, int n)
     gmtime_r(&now, &tm);
     char when[64];
     strftime(when, sizeof when, "%a %b %d %H:%M:%S UTC %Y", &tm);
-    int id = (int)(now % 65536);
+    int id = cap_dns_last_id();
     outf(s, "\n; <<>> DiG 9.18.28 <<>> %s%s%s\n;; global options: +cmd\n;; Got answer:\n"
             ";; ->>HEADER<<- opcode: QUERY, status: %s, id: %d\n"
             ";; flags: qr aa rd ra; QUERY: 1, ANSWER: %d, AUTHORITY: 0, ADDITIONAL: 1\n\n"
@@ -1218,6 +1218,23 @@ void pc_unix_run(Session *s, char **t, int n)
         pc_curl_cmd(s, n > 1 ? t[n - 1] : NULL);
     } else if (!strcmp(c, "scp")) {
         pc_scp(s, t, n);
+    } else if (!strcmp(c, "tcpdump") || (!strcmp(c, "tshark") && !mac)) {
+        cap_pc_tcpdump(s, t, n, sudo, !strcmp(c, "tshark"));
+    } else if (cap_pc_jobs(s, t, n, sudo)) {
+        ;
+    } else if (!strcmp(c, "rm") && n > 1) {
+        for (int i = 1; i < n; i++) {
+            if (t[i][0] == '-')
+                continue;
+            int k = file_find(d, t[i]);
+            if (k < 0) {
+                outf(s, "rm: cannot remove '%s': No such file or directory\n", t[i]);
+                continue;
+            }
+            free(d->files[k].data);
+            d->files[k] = d->files[--d->nfiles];
+            lab_changed();
+        }
     } else if (!strcmp(c, "ls")) {
         for (int k = 0; k < d->nfiles; k++)
             outf(s, "%s%s", k ? "  " : "", d->files[k].name);
@@ -1240,12 +1257,14 @@ void pc_unix_run(Session *s, char **t, int n)
             out(s, "netsim's macOS: ifconfig [en0], ipconfig getifaddr|getpacket en0, networksetup -getinfo "
                    "Ethernet, sudo networksetup -setmanual|-setdhcp|-setdnsservers Ethernet ..., netstat -rn, "
                    "route -n get default, arp -a, scutil --dns, ping [-c N], traceroute, dig, nslookup, curl, "
-                   "ssh, scp\n");
+                   "ssh, scp, ls, rm, sudo tcpdump [-i en0] [-nn] [-c N] [-w F] [filter] [&], tcpdump -r F, jobs, "
+                   "kill %1, fg\n");
         else
             out(s, "netsim's Linux: ip [-br] addr|route|neigh|link, ip -6 route, sudo ip addr add|del|flush, "
                    "sudo ip route add|del default via G, ifconfig, hostname -I, cat /etc/resolv.conf, "
                    "resolvectl [status|dns eth0 X], sudo dhclient [-v] [-r] eth0, ping [-c N], traceroute, "
-                   "dig, nslookup, curl, ssh, scp\n");
+                   "dig, nslookup, curl, ssh, scp, ls, cat, rm, sudo tcpdump [-i eth0] [-nn] [-c N] [-w F] [-v] [-e] "
+                   "[filter] [&], tcpdump -r F, tshark -r F [-Y filter] [-V], jobs, kill %1, fg\n");
     } else if (mac) {
         outf(s, "zsh: command not found: %s\n", c);
     } else {
